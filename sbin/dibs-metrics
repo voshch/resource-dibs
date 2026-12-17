@@ -1,0 +1,912 @@
+#!/usr/bin/env python3
+"""dibs-metrics: per-user RAM, CPU and disk history, host samples and OOM events into MariaDB, monitoring only."""
+
+import argparse
+import collections
+import datetime as dt
+import glob
+import json
+import logging
+import os
+import pwd
+import re
+import signal
+import subprocess
+import threading
+import time
+from collections import namedtuple
+
+log = logging.getLogger("dibs-metrics")
+DB_SOCKET = "/run/mysqld/mysqld.sock"
+MIB = 1024 * 1024
+TOP_N = 5
+TOP_FLOOR = 256 * MIB
+RING_FLOOR = 8 * MIB
+RING_S = 1800
+SCAN_EVERY_S = 60
+STALL_PSI = 10.0
+STALL_CLEAR_MIN = 3
+GROWTH_S = 300
+SNAP_PROCESSES = 150
+SNAP_COMMANDS = 12
+MINUTE_S = 60
+RETENTION_EVERY_S = 86400
+RETENTION_BATCH = 5000
+PENDING_MAX_AGE_S = 3600
+FIRST_LOOKBACK_S = 7 * 86400
+JOURNAL_SLACK_S = 120
+JOURNAL_TIMEOUT_S = 30
+DISK_EVERY_S = 900
+REPQUOTA_TIMEOUT_S = 30
+LOGIN_UIDS = range(1000, 60000)
+KIB_PER_MIB = 1024
+TABLES = [
+    "user_usage",
+    "top_processes",
+    "host_samples",
+    "server_events",
+    "uptime_checks",
+    "beats",
+    "stall_snapshots",
+    "disk_usage",
+]
+INTERPRETER_RE = re.compile(r"^(python[0-9.]*|node|ruby|perl|bash|sh)$")
+CODE_FLAG_RE = re.compile(r"^(-[A-Za-z]*[ce]|--eval|--command)$")
+SAFE_NAME_RE = re.compile(r"^[\w./+-]+$")
+VALUE_FLAGS = {"-W", "-X", "-Q", "-I", "-r", "--require"}
+OOM_RE = re.compile(
+    r"Out of memory: Killed process (\d+) \((.*)\) total-vm:\d+kB, anon-rss:(\d+)kB, "
+    r"file-rss:\d+kB, shmem-rss:\d+kB, UID:(\d+) "
+)
+
+Entry = namedtuple("Entry", "uid key anon file swap cpu_usec stall_usec")
+Proc = namedtuple("Proc", "uid pid start rss name age_s cpu_milli")
+Event = namedtuple("Event", "ts kind user detail epoch pid name rss_mib")
+Scan = namedtuple("Scan", "ts procs users mem_avail_mib swap_used_mib psi_mem_full load1")
+HostSample = namedtuple(
+    "HostSample",
+    "load1 cpu_milli cpu_total_milli mem_total_mib mem_avail_mib "
+    "swap_total_mib swap_used_mib psi_mem_full psi_io_full psi_cpu_some",
+)
+
+INSERT_SQL = {
+    "user_usage": "INSERT IGNORE INTO user_usage (ts, user, anon_avg_mib, anon_max_mib, file_avg_mib, swap_avg_mib, "
+    "swap_max_mib, cpu_avg_milli, cpu_max_milli, mem_stall_ms) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+    "top_processes": "INSERT IGNORE INTO top_processes (ts, user, place, pid, name, rss_mib, age_s, cpu_milli) "
+    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+    "host_samples": "INSERT IGNORE INTO host_samples (ts, load1, cpu_milli, cpu_total_milli, mem_total_mib, "
+    "mem_avail_mib, swap_total_mib, swap_used_mib, psi_mem_full, psi_io_full, psi_cpu_some) "
+    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+    "server_events": "INSERT IGNORE INTO server_events (ts, kind, user, detail) VALUES (%s,%s,%s,%s)",
+    "stall_snapshots": "INSERT IGNORE INTO stall_snapshots (ts, end_ts, taken_ts, doc) VALUES (%s,%s,%s,%s)",
+    "disk_usage": "INSERT IGNORE INTO disk_usage (ts, user, fs, own_mib, container_mib, soft_mib) "
+    "VALUES (%s,%s,%s,%s,%s,%s)",
+}
+
+
+def utc(ts):
+    """Naive UTC datetime of an epoch time."""
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None, microsecond=0)
+
+
+def bucket_start(ts, minutes):
+    """Epoch start of the rollup bucket holding ts."""
+    size = minutes * 60
+    return int(ts // size) * size
+
+
+def read_text(path):
+    """File contents, or None when it is gone or unreadable."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def read_bytes(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def parse_kv(text):
+    """Integer values of 'key value' lines."""
+    out = {}
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1].lstrip("-").isdigit():
+            out[parts[0]] = int(parts[1])
+    return out
+
+
+def parse_pressure(text):
+    """{'some': {'avg60': f, 'total': n}, 'full': ...} of a pressure file."""
+    out = {}
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        fields = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
+        try:
+            out[parts[0]] = {"avg60": float(fields.get("avg60", 0)), "total": int(fields.get("total", 0))}
+        except ValueError:
+            continue
+    return out
+
+
+def read_cgroup(path):
+    """(anon, file, swap, cpu_usec, stall_usec) of one cgroup directory, None when it vanished."""
+    stat = read_text(os.path.join(path, "memory.stat"))
+    if stat is None:
+        return None
+    mem = parse_kv(stat)
+    swap = parse_kv("swap " + (read_text(os.path.join(path, "memory.swap.current")) or "0").strip())
+    cpu = parse_kv(read_text(os.path.join(path, "cpu.stat")))
+    psi = parse_pressure(read_text(os.path.join(path, "memory.pressure")))
+    return (
+        mem.get("anon", 0),
+        mem.get("file", 0),
+        swap.get("swap", 0),
+        cpu.get("usage_usec", 0),
+        psi.get("full", {}).get("total", 0),
+    )
+
+
+def pid_uid(proc_root, pid):
+    try:
+        return os.stat(os.path.join(proc_root, str(pid))).st_uid
+    except OSError:
+        return None
+
+
+def job_owner(path, proc_root):
+    """Uid of the first non-root process at or below path."""
+    for root, _dirs, files in os.walk(path):
+        if "cgroup.procs" not in files:
+            continue
+        for line in (read_text(os.path.join(root, "cgroup.procs")) or "").split():
+            uid = pid_uid(proc_root, line) if line.isdigit() else None
+            if uid:
+                return uid
+    return None
+
+
+def read_entries(cg_root, proc_root):
+    """One Entry per user slice and per Slurm job cgroup."""
+    entries = []
+    for path in sorted(glob.glob(os.path.join(cg_root, "user.slice", "user-*.slice"))):
+        m = re.fullmatch(r"user-(\d+)\.slice", os.path.basename(path))
+        got = read_cgroup(path) if m else None
+        if got:
+            entries.append(Entry(int(m.group(1)), path, *got))
+    for path in sorted(glob.glob(os.path.join(cg_root, "system.slice", "*slurmstepd.scope", "job_*"))):
+        uid = job_owner(path, proc_root)
+        got = read_cgroup(path) if uid is not None else None
+        if got:
+            entries.append(Entry(uid, path, *got))
+    return entries
+
+
+def user_name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+class Rollup:
+    """Accumulates per-user samples of one bucket."""
+
+    def __init__(self, bucket):
+        self.bucket = bucket
+        self.samples = 0
+        self.cpu_samples = 0
+        self.users = {}
+
+    def user(self, uid):
+        return self.users.setdefault(uid, {"anon": [], "file": 0, "swap": [], "cpu": [], "stall": 0})
+
+    def add(self, entries, prev, elapsed):
+        """Add one sample, prev maps entry key to the previous (cpu_usec, stall_usec), elapsed in seconds."""
+        self.samples += 1
+        have_prev = prev is not None and elapsed > 0
+        if have_prev:
+            self.cpu_samples += 1
+        per_uid = {}
+        for e in entries:
+            u = per_uid.setdefault(e.uid, [0, 0, 0, 0, 0])
+            u[0] += e.anon
+            u[1] += e.file
+            u[2] += e.swap
+            old = prev.get(e.key) if have_prev else None
+            if old:
+                u[3] += max(0, e.cpu_usec - old[0])
+                u[4] += max(0, e.stall_usec - old[1])
+        for uid, (anon, file, swap, cpu_delta, stall_delta) in per_uid.items():
+            acc = self.user(uid)
+            acc["anon"].append(anon)
+            acc["file"] += file
+            acc["swap"].append(swap)
+            if have_prev:
+                acc["cpu"].append(cpu_delta / elapsed / 1000)
+                acc["stall"] += stall_delta
+
+    def rows(self, name_of=user_name):
+        """user_usage rows of the bucket."""
+        ts = utc(self.bucket)
+        rows = []
+        n = max(self.samples, 1)
+        nc = max(self.cpu_samples, 1)
+        for uid, acc in sorted(self.users.items()):
+            rows.append(
+                (
+                    ts,
+                    name_of(uid)[:64],
+                    round(sum(acc["anon"]) / n / MIB),
+                    round(max(acc["anon"]) / MIB),
+                    round(acc["file"] / n / MIB),
+                    round(sum(acc["swap"]) / n / MIB),
+                    round(max(acc["swap"]) / MIB),
+                    round(sum(acc["cpu"]) / nc),
+                    round(max(acc["cpu"], default=0)),
+                    round(acc["stall"] / 1000),
+                )
+            )
+        return rows
+
+
+def keyed_totals(entries):
+    return {e.key: (e.cpu_usec, e.stall_usec) for e in entries}
+
+
+def parse_stat(text):
+    """(comm, fields after the state-bearing paren) of /proc/pid/stat, split after the last ')'."""
+    left = text.index("(")
+    right = text.rindex(")")
+    return text[left + 1 : right], text[right + 2 :].split()
+
+
+def safe_name(name, comm):
+    return name if SAFE_NAME_RE.match(name) else comm
+
+
+def script_name(comm, cmdline):
+    """Process name: comm, or the script or module an interpreter runs. Never an argument."""
+    argv = [a.decode("utf-8", "replace") for a in cmdline.split(b"\0") if a]
+    if not (INTERPRETER_RE.match(comm) or (argv and INTERPRETER_RE.match(os.path.basename(argv[0])))):
+        return comm
+    args = argv[1:]
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if CODE_FLAG_RE.match(arg):
+            return comm
+        if arg == "-m":
+            return safe_name(args[i + 1], comm) if i + 1 < len(args) else comm
+        if arg in VALUE_FLAGS:
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        return safe_name(os.path.basename(arg.rstrip("/")), comm)
+    return comm
+
+
+def clean_name(name):
+    return "".join(c for c in name if c.isprintable())[:64]
+
+
+def scan_procs(proc_root, page_size, clk_tck, floor=TOP_FLOOR):
+    """Processes with RSS at or above floor."""
+    uptime_text = read_text(os.path.join(proc_root, "uptime")) or "0"
+    uptime = float(uptime_text.split()[0])
+    procs = []
+    for entry in os.listdir(proc_root):
+        if not entry.isdigit():
+            continue
+        base = os.path.join(proc_root, entry)
+        try:
+            statm = read_text(os.path.join(base, "statm"))
+            rss = int(statm.split()[1]) * page_size
+            if rss < floor:
+                continue
+            uid = os.stat(base).st_uid
+            comm, rest = parse_stat(read_text(os.path.join(base, "stat")))
+            cmdline = read_bytes(os.path.join(base, "cmdline")) or b""
+            ticks = int(rest[11]) + int(rest[12])
+            start = int(rest[19])
+        except (OSError, AttributeError, IndexError, ValueError):
+            continue
+        age = max(uptime - start / clk_tck, 0)
+        cpu_milli = round(1000 * (ticks / clk_tck) / age) if age > 0 else 0
+        procs.append(Proc(uid, int(entry), start, rss, clean_name(script_name(comm, cmdline)), int(age), cpu_milli))
+    return procs
+
+
+def keep_peaks(peaks, procs):
+    """Fold procs into peaks, keeping the highest RSS per (uid, pid, start)."""
+    for p in procs:
+        key = (p.uid, p.pid, p.start)
+        if key not in peaks or p.rss > peaks[key].rss:
+            peaks[key] = p
+
+
+def top_rows(peaks, bucket, name_of=user_name, floor=TOP_FLOOR, top_n=TOP_N):
+    """top_processes rows: each user's largest processes by peak RSS."""
+    by_uid = {}
+    for p in peaks.values():
+        if p.rss >= floor:
+            by_uid.setdefault(p.uid, []).append(p)
+    ts = utc(bucket)
+    rows = []
+    for uid, plist in sorted(by_uid.items()):
+        plist.sort(key=lambda p: (-p.rss, p.pid))
+        for place, p in enumerate(plist[:top_n], 1):
+            rows.append((ts, name_of(uid)[:64], place, p.pid, p.name, p.rss // MIB, p.age_s, p.cpu_milli))
+    return rows
+
+
+def read_cpu_jiffies(proc_root):
+    """(non-idle, total, cpu count) from /proc/stat."""
+    text = read_text(os.path.join(proc_root, "stat")) or ""
+    lines = text.splitlines()
+    nproc = sum(1 for line in lines if re.match(r"cpu\d+ ", line))
+    for line in lines:
+        if line.startswith("cpu "):
+            v = [int(x) for x in line.split()[1:9]]
+            idle = v[3] + v[4]
+            busy = v[0] + v[1] + v[2] + v[5] + v[6] + v[7]
+            return busy, busy + idle, nproc
+    raise ValueError("no cpu line in /proc/stat")
+
+
+def read_host(proc_root, prev_jiffies):
+    """(HostSample, new jiffies) from a /proc tree."""
+    busy, total, nproc = read_cpu_jiffies(proc_root)
+    dtotal = total - prev_jiffies[1]
+    milli = round(nproc * 1000 * (busy - prev_jiffies[0]) / dtotal) if dtotal > 0 else 0
+    mem = {
+        k: int(v.split()[0])
+        for k, v in (
+            line.split(":", 1)
+            for line in (read_text(os.path.join(proc_root, "meminfo")) or "").splitlines()
+            if ":" in line
+        )
+    }
+    load1 = float((read_text(os.path.join(proc_root, "loadavg")) or "0").split()[0])
+    psi_mem = parse_pressure(read_text(os.path.join(proc_root, "pressure/memory")))
+    psi_io = parse_pressure(read_text(os.path.join(proc_root, "pressure/io")))
+    psi_cpu = parse_pressure(read_text(os.path.join(proc_root, "pressure/cpu")))
+    sample = HostSample(
+        load1,
+        max(milli, 0),
+        nproc * 1000,
+        mem["MemTotal"] // 1024,
+        mem["MemAvailable"] // 1024,
+        mem["SwapTotal"] // 1024,
+        (mem["SwapTotal"] - mem["SwapFree"]) // 1024,
+        psi_mem.get("full", {}).get("avg60", 0.0),
+        psi_io.get("full", {}).get("avg60", 0.0),
+        psi_cpu.get("some", {}).get("avg60", 0.0),
+    )
+    return sample, (busy, total)
+
+
+def read_pressure_state(proc_root):
+    """(mem_avail_mib, swap_used_mib, psi_mem_full, load1) of a /proc tree."""
+    mem = parse_kv(re.sub(r":| kB", "", read_text(os.path.join(proc_root, "meminfo")) or ""))
+    psi = parse_pressure(read_text(os.path.join(proc_root, "pressure/memory")))
+    load1 = float((read_text(os.path.join(proc_root, "loadavg")) or "0").split()[0])
+    return (
+        mem.get("MemAvailable", 0) // 1024,
+        (mem.get("SwapTotal", 0) - mem.get("SwapFree", 0)) // 1024,
+        psi.get("full", {}).get("avg60", 0.0),
+        load1,
+    )
+
+
+def parse_subuid(text):
+    """[(first, count, owner)] of an /etc/subuid file."""
+    out = []
+    for line in text.splitlines():
+        f = line.strip().split(":")
+        if len(f) == 3 and f[1].isdigit() and f[2].isdigit():
+            out.append((int(f[1]), int(f[2]), f[0]))
+    return out
+
+
+def parse_repquota(text):
+    """{uid: (used_kib, soft_kib)} from `repquota -u -n -O csv`."""
+    out = {}
+    for line in text.splitlines()[1:]:
+        f = line.split(",")
+        if len(f) >= 5 and f[0][:1] == "#" and f[0][1:].isdigit() and f[3].isdigit() and f[4].isdigit():
+            out[int(f[0][1:])] = (int(f[3]), int(f[4]))
+    return out
+
+
+def disk_rows(ts, fs, quota, subuids, name_of=user_name):
+    """disk_usage rows of one filesystem: subuid files under their owner, service accounts and unknown ids as system."""
+    totals = {}
+    for uid, (used, soft) in quota.items():
+        owner = next((o for first, count, o in subuids if first <= uid < first + count), None)
+        name = name_of(uid) if uid in LOGIN_UIDS else "system"
+        user = owner or ("system" if name.isdigit() else name)
+        own, container, limit = totals.get(user, (0, 0, 0))
+        totals[user] = (own + (0 if owner else used), container + (used if owner else 0), max(limit, soft))
+    return [
+        (ts, user[:64], fs, own // KIB_PER_MIB, container // KIB_PER_MIB, soft // KIB_PER_MIB)
+        for user, (own, container, soft) in sorted(totals.items())
+    ]
+
+
+def user_totals(entries):
+    """{uid: (anon, swap)} over the slices and Slurm jobs of one read."""
+    totals = {}
+    for e in entries:
+        anon, swap = totals.get(e.uid, (0, 0))
+        totals[e.uid] = (anon + e.anon, swap + e.swap)
+    return totals
+
+
+class StallTracker:
+    """Opens when memory pressure reaches limit, closes after clear calm minutes."""
+
+    def __init__(self, limit=STALL_PSI, clear=STALL_CLEAR_MIN):
+        self.limit = limit
+        self.clear = clear
+        self.start = None
+        self.last = None
+        self.peak = 0.0
+        self.calm = 0
+        self.kills = []
+
+    def update(self, ts, psi):
+        """Take one host sample, (start, end, peak, kills) on the sample that closes a stall."""
+        if psi >= self.limit:
+            if self.start is None:
+                self.start, self.peak, self.kills = ts, 0.0, []
+            self.last, self.calm = ts, 0
+            self.peak = max(self.peak, psi)
+            return None
+        if self.start is None:
+            return None
+        self.calm += 1
+        if self.calm < self.clear:
+            return None
+        done = (self.start, self.last, self.peak, self.kills)
+        self.start, self.kills = None, []
+        return done
+
+
+def pick_scan(ring, before, limit=STALL_PSI):
+    """Latest scan before the given time under the pressure limit, else the oldest kept."""
+    calm = [s for s in ring if s.ts < before and s.psi_mem_full < limit]
+    return calm[-1] if calm else (ring[0] if ring else None)
+
+
+def earlier_scan(ring, taken, gap=GROWTH_S):
+    """Latest scan at least gap seconds older than taken, else the oldest one before it."""
+    older = [s for s in ring if s.ts <= taken.ts - gap]
+    if older:
+        return older[-1]
+    return next((s for s in ring if s.ts < taken.ts), None)
+
+
+def snapshot_doc(scan, earlier, kills, start, end, name_of=user_name):
+    """JSON document of one stall: processes by RSS, the killed ones marked, with users and commands."""
+    killed = {k.pid: k for k in kills}
+    was = {(p.uid, p.pid, p.start): p.rss for p in earlier.procs} if earlier else None
+    ranked = sorted(scan.procs, key=lambda p: (-p.rss, p.pid))
+    shown = ranked[:SNAP_PROCESSES] + [p for p in ranked[SNAP_PROCESSES:] if p.pid in killed]
+    rows = []
+    for p in shown:
+        grew = None if was is None else (p.rss - was.get((p.uid, p.pid, p.start), 0)) // MIB
+        rows.append(
+            {
+                "user": name_of(p.uid)[:64],
+                "pid": p.pid,
+                "name": p.name,
+                "rss_mib": p.rss // MIB,
+                "grew_mib": grew,
+                "age_s": p.age_s,
+                "cpu_milli": p.cpu_milli,
+                "killed": p.pid in killed,
+                "absent": False,
+            }
+        )
+    seen = {r["pid"] for r in rows}
+    for k in kills:
+        if k.pid not in seen:
+            rows.append(
+                {
+                    "user": k.user,
+                    "pid": k.pid,
+                    "name": k.name,
+                    "rss_mib": k.rss_mib,
+                    "grew_mib": None,
+                    "age_s": None,
+                    "cpu_milli": None,
+                    "killed": True,
+                    "absent": True,
+                }
+            )
+    rows.sort(key=lambda r: (-r["rss_mib"], r["pid"]))
+    commands = {}
+    for p in scan.procs:
+        c = commands.setdefault((p.uid, p.name), [0, 0])
+        c[0] += 1
+        c[1] += p.rss
+    top = sorted(commands.items(), key=lambda kv: -kv[1][1])[:SNAP_COMMANDS]
+    users = sorted(scan.users.items(), key=lambda kv: -kv[1][0])
+    return {
+        "source": "scan",
+        "taken": int(scan.ts),
+        "start": int(start),
+        "end": int(end),
+        "mem_avail_mib": scan.mem_avail_mib,
+        "swap_used_mib": scan.swap_used_mib,
+        "psi_mem_full": scan.psi_mem_full,
+        "load1": scan.load1,
+        "not_listed": len(scan.procs) - len(shown),
+        "users": [{"user": name_of(u)[:64], "anon_mib": a // MIB, "swap_mib": s // MIB} for u, (a, s) in users],
+        "commands": [{"user": name_of(u)[:64], "name": n, "count": c, "rss_mib": r // MIB} for (u, n), (c, r) in top],
+        "processes": rows,
+    }
+
+
+def boot_time(proc_root):
+    for line in (read_text(os.path.join(proc_root, "stat")) or "").splitlines():
+        if line.startswith("btime "):
+            return int(line.split()[1])
+    raise ValueError("no btime in /proc/stat")
+
+
+def format_size(kb):
+    if kb >= 1024 * 1024:
+        return f"{kb / 1024 / 1024:.1f} GB"
+    return f"{kb / 1024:.1f} MB"
+
+
+def parse_oom(message, ts, name_of=user_name):
+    """Event of an 'Out of memory: Killed process' kernel line, None for any other line."""
+    m = OOM_RE.search(message)
+    if not m:
+        return None
+    comm = m.group(2)
+    kb = int(m.group(3))
+    user = name_of(int(m.group(4)))[:64]
+    return Event(
+        utc(ts), "oom_kill", user, f"{comm} {format_size(kb)}"[:190], ts, int(m.group(1)), comm[:64], kb // 1024
+    )
+
+
+def parse_journal(output, name_of=user_name):
+    """(events, newest timestamp in seconds) from journalctl -o json output."""
+    events = []
+    newest = 0.0
+    for line in output.splitlines():
+        try:
+            rec = json.loads(line)
+            ts = int(rec["__REALTIME_TIMESTAMP"]) / 1e6
+            message = rec.get("MESSAGE")
+        except (ValueError, KeyError, TypeError):
+            continue
+        newest = max(newest, ts)
+        if isinstance(message, str):
+            ev = parse_oom(message, ts, name_of)
+            if ev:
+                events.append(ev)
+    return events, newest
+
+
+def read_state(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return float(data["journal_ts"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def write_state(path, journal_ts):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"journal_ts": journal_ts}, f)
+    os.replace(tmp, path)
+
+
+def read_oom_events(state_path, now):
+    """New OOM kill events since the saved position, moving the position forward."""
+    since = read_state(state_path)
+    if since is None:
+        since = now - FIRST_LOOKBACK_S
+    cmd = [
+        "journalctl",
+        "-k",
+        "--since",
+        f"@{since:.3f}",
+        "-g",
+        "Out of memory: Killed process",
+        "-o",
+        "json",
+        "--no-pager",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=JOURNAL_TIMEOUT_S)
+    if res.returncode not in (0, 1):
+        raise RuntimeError(f"journalctl exit {res.returncode}: {res.stderr.strip()[:200]}")
+    events, newest = parse_journal(res.stdout)
+    write_state(state_path, max(newest, now - JOURNAL_SLACK_S))
+    return events
+
+
+class Db:
+    """MariaDB writer: a queue of rows flushed by a worker thread, kept in memory while the database is down."""
+
+    def __init__(self, name):
+        self.name = name
+        self.conn = None
+        self.lock = threading.Lock()
+        self.pending = []
+        self.wake = threading.Event()
+        self.stopping = False
+        self.retention_days = None
+        self.thread = threading.Thread(target=self.run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stopping = True
+        self.wake.set()
+        self.thread.join(timeout=30)
+
+    def add(self, table, rows):
+        now = time.monotonic()
+        with self.lock:
+            self.pending.extend((now, table, r) for r in rows)
+        self.wake.set()
+
+    def request_retention(self, days):
+        self.retention_days = days
+        self.wake.set()
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+        self.conn = None
+
+    def connect(self):
+        import pymysql
+
+        if self.conn is None:
+            self.conn = pymysql.connect(
+                unix_socket=DB_SOCKET,
+                user="root",
+                database=self.name,
+                autocommit=True,
+                connect_timeout=5,
+                read_timeout=30,
+                write_timeout=30,
+            )
+        return self.conn
+
+    def flush(self):
+        """Write queued rows, keeping the ones a down database could not take."""
+        import pymysql
+
+        transient = (pymysql.err.OperationalError, pymysql.err.InterfaceError)
+        with self.lock:
+            batch, self.pending = self.pending, []
+        horizon = time.monotonic() - PENDING_MAX_AGE_S
+        fresh = [x for x in batch if x[0] >= horizon]
+        if len(fresh) < len(batch):
+            log.warning("dropped %d queued rows older than an hour", len(batch) - len(fresh))
+        for i, (_t, table, row) in enumerate(fresh):
+            try:
+                with self.connect().cursor() as cur:
+                    cur.execute(INSERT_SQL[table], row)
+            except transient as e:
+                log.warning("database unreachable, %d rows queued: %s", len(fresh) - i, e)
+                self.close()
+                with self.lock:
+                    self.pending = fresh[i:] + self.pending
+                return
+            except Exception as e:
+                log.warning("dropping %s row %s: %s", table, str(row)[:200], e)
+
+    def retain(self, days):
+        """Delete rows older than days from every table, in batches."""
+        import pymysql
+
+        cutoff = utc(time.time() - days * 86400)
+        for table in TABLES:
+            while True:
+                try:
+                    with self.connect().cursor() as cur:
+                        n = cur.execute(f"DELETE FROM {table} WHERE ts < %s LIMIT {RETENTION_BATCH}", (cutoff,))
+                except (pymysql.err.OperationalError, pymysql.err.InterfaceError) as e:
+                    log.warning("retention on %s paused: %s", table, e)
+                    self.close()
+                    return
+                if n < RETENTION_BATCH:
+                    break
+                time.sleep(0.2)
+
+    def run(self):
+        while True:
+            self.wake.wait(10)
+            self.wake.clear()
+            try:
+                self.flush()
+                days, self.retention_days = self.retention_days, None
+                if days is not None:
+                    self.retain(days)
+            except Exception as e:
+                log.warning("database worker: %s", e)
+            if self.stopping:
+                try:
+                    self.flush()
+                except Exception as e:
+                    log.warning("final flush: %s", e)
+                return
+
+
+class Collector:
+    """Sampling state: rollup bucket, process peaks and the host cpu baseline."""
+
+    def __init__(self, a):
+        self.a = a
+        self.db = Db(a.db_name)
+        self.rollup = None
+        self.prev = None
+        self.prev_t = None
+        self.peaks = {}
+        self.entries = []
+        self.ring = collections.deque(maxlen=RING_S // SCAN_EVERY_S)
+        self.tracker = StallTracker()
+        self.jiffies = read_cpu_jiffies(a.proc_root)[:2]
+        self.page_size = os.sysconf("SC_PAGE_SIZE")
+        self.clk_tck = os.sysconf("SC_CLK_TCK")
+
+    def flush_bucket(self):
+        if self.rollup is None:
+            return
+        self.db.add("user_usage", self.rollup.rows())
+        self.db.add("top_processes", top_rows(self.peaks, self.rollup.bucket))
+        self.peaks = {}
+
+    def sample(self):
+        wall = time.time()
+        mono = time.monotonic()
+        bucket = bucket_start(wall, self.a.rollup_min)
+        if self.rollup is None or self.rollup.bucket != bucket:
+            self.flush_bucket()
+            self.rollup = Rollup(bucket)
+        entries = read_entries(self.a.cgroup_root, self.a.proc_root)
+        elapsed = mono - self.prev_t if self.prev_t is not None else 0
+        self.rollup.add(entries, self.prev, elapsed)
+        self.prev = keyed_totals(entries)
+        self.prev_t = mono
+        self.entries = entries
+
+    def scan(self):
+        procs = scan_procs(self.a.proc_root, self.page_size, self.clk_tck, RING_FLOOR)
+        keep_peaks(self.peaks, [p for p in procs if p.rss >= TOP_FLOOR])
+        self.ring.append(Scan(time.time(), procs, user_totals(self.entries), *read_pressure_state(self.a.proc_root)))
+
+    def snapshot(self, start, end, kills):
+        scan = pick_scan(self.ring, start)
+        if scan is None:
+            log.warning("no scan kept for the stall at %s", utc(start))
+            return
+        doc = snapshot_doc(scan, earlier_scan(self.ring, scan), kills, start, end)
+        self.db.add("stall_snapshots", [(utc(start), utc(end), utc(scan.ts), json.dumps(doc))])
+
+    def host(self):
+        sample, self.jiffies = read_host(self.a.proc_root, self.jiffies)
+        now = time.time()
+        self.db.add("host_samples", [(utc(int(now // MINUTE_S) * MINUTE_S), *sample)])
+        done = self.tracker.update(now, sample.psi_mem_full)
+        if done:
+            start, end, peak, kills = done
+            minutes = max(round((end - start) / MINUTE_S), 1)
+            self.db.add("server_events", [(utc(start), "stall", "", f"{minutes} min, pressure up to {peak:.0f} %")])
+            self.snapshot(start, end, kills)
+
+    def events(self):
+        kills = read_oom_events(self.a.state, time.time())
+        self.db.add("server_events", [k[:4] for k in kills])
+        if kills and self.tracker.start is not None:
+            self.tracker.kills.extend(kills)
+        elif kills:
+            start = min(k.epoch for k in kills)
+            self.snapshot(start, max(k.epoch for k in kills), kills)
+
+    def disk(self):
+        ts = utc(int(time.time() // DISK_EVERY_S) * DISK_EVERY_S)
+        subuids = parse_subuid(read_text(self.a.subuid) or "")
+        for fs in self.a.disk_fs:
+            res = subprocess.run(
+                ["repquota", "-u", "-n", "-O", "csv", fs], capture_output=True, text=True, timeout=REPQUOTA_TIMEOUT_S
+            )
+            if res.returncode:
+                raise RuntimeError(f"repquota {fs} exit {res.returncode}: {res.stderr.strip()[:200]}")
+            self.db.add("disk_usage", disk_rows(ts, fs, parse_repquota(res.stdout), subuids))
+
+    def reboot(self):
+        self.db.add("server_events", [(utc(boot_time(self.a.proc_root)), "reboot", "", "")])
+
+
+def guarded(name, fn):
+    try:
+        fn()
+    except Exception as e:
+        log.warning("%s failed: %s", name, e)
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Per-user RAM, CPU and disk history, host samples and OOM events into MariaDB"
+    )
+    p.add_argument("--interval", type=float, default=10, help="seconds between cgroup reads")
+    p.add_argument("--rollup-min", type=int, default=5, help="minutes per user_usage bucket, aligned to the clock")
+    p.add_argument("--retention-days", type=int, default=90, help="delete rows older than this many days")
+    p.add_argument("--db-name", default="dibs", help="database holding the tables")
+    p.add_argument("--state", default="/var/lib/dibs-metrics/state.json", help="file holding the last journal position")
+    p.add_argument("--cgroup-root", default="/sys/fs/cgroup", help="cgroup v2 mount")
+    p.add_argument("--proc-root", default="/proc", help="procfs mount")
+    p.add_argument("--disk-fs", action="append", default=[], help="filesystem with user quotas to read, repeatable")
+    p.add_argument("--subuid", default="/etc/subuid", help="file mapping container uid ranges to their owners")
+    p.add_argument("-v", action="store_true", help="debug logging")
+    a = p.parse_args()
+    logging.basicConfig(level=logging.DEBUG if a.v else logging.INFO, format="%(levelname)s %(message)s")
+
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+
+    c = Collector(a)
+    c.db.start()
+    guarded("reboot record", c.reboot)
+    start = time.monotonic()
+    due = {
+        "sample": start,
+        "scan": start,
+        "host": start + MINUTE_S,
+        "events": start + 5,
+        "disk": start + 5,
+        "retention": start + MINUTE_S,
+    }
+    tasks = {
+        "sample": (c.sample, a.interval),
+        "scan": (c.scan, SCAN_EVERY_S),
+        "host": (c.host, MINUTE_S),
+        "events": (c.events, MINUTE_S),
+        "disk": (c.disk, DISK_EVERY_S),
+        "retention": (lambda: c.db.request_retention(a.retention_days), RETENTION_EVERY_S),
+    }
+    log.info("sampling every %ss, rollup %d min", a.interval, a.rollup_min)
+    while not stop.is_set():
+        now = time.monotonic()
+        for name, (fn, every) in tasks.items():
+            if due[name] <= now:
+                guarded(name, fn)
+                due[name] += every
+                if due[name] <= now:
+                    due[name] = now + every
+        stop.wait(max(min(due.values()) - time.monotonic(), 0))
+    log.info("stopping")
+    guarded("final bucket", c.flush_bucket)
+    c.db.stop()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,14 @@
+[Unit]
+Description=Uptime checks every minute
+After=network-online.target mariadb.service
+Wants=network-online.target
+[Service]
+Type=notify
+ExecStart=/usr/local/sbin/dibs-beat
+StateDirectory=dibs-metrics
+WatchdogSec=180
+Restart=always
+RestartSec=5
+OOMScoreAdjust=-900
+[Install]
+WantedBy=multi-user.target

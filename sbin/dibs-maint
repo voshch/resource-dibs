@@ -1,0 +1,354 @@
+#!/bin/bash
+# dibs-maint - maintenance windows.
+#
+#   dibs-maint tick         follow the windows file: warn, close logins and log
+#                           everyone out at a window's start, reopen at its end.
+#                           A timer runs this every minute, a path unit on change.
+#   dibs-maint boot         close logins before ssh starts if a window is running,
+#                           the first tick then logs out and cancels. Runs at boot.
+#   dibs-maint end [--force]
+#                           reopen logins and tell every terminal. A scheduled
+#                           window is ended with dibs maint end ID, --force
+#                           reopens it here and tick then leaves that window alone
+#   dibs-maint warn MIN     tell every terminal maintenance starts in MIN minutes
+#   dibs-maint say TEXT     tell every terminal anything
+#   dibs-maint status       logins open or closed, active and next window, warnings sent
+#
+# Windows come from $DIBS_MAINT_WINDOWS, one "id start end reason" line each,
+# written by the dashboard. Messages go to every terminal a person has open: SSH
+# shells, tmux panes, desktop terminal windows, editor terminals. Not through
+# wall: wall reads utmp, and terminals mostly never register there. Logins
+# are closed with /run/nologin, which sshd checks. Groups in $DIBS_MAINT_EXEMPT
+# still get in and are never logged out. Slurm gets a maint-ID reservation per
+# window, and running jobs are cancelled at the start.
+# Settings are read from the environment, then from KEY=value lines of
+# $DIBS_MAINT_CONF (default /etc/dibs/maint.conf) when root owns it and only
+# root can write it.
+set -u
+export LC_ALL=C
+NAME=$(basename "$0")
+KEYS="NOLOGIN MARK STATE WINDOWS WARN EXEMPT LINGER SLURM LOGOUT GRACE PAUSE NOTIFY CLI"
+
+SANDBOXED=${DIBS_MAINT_NOLOGIN+x}${DIBS_MAINT_MARK+x}${DIBS_MAINT_STATE+x}
+sandboxed() { [ "$SANDBOXED" = xxx ]; }   # the environment overrides every path the script writes, as the tests do
+
+load_conf() {   # KEY=value lines of the conf file into DIBS_MAINT_KEY, the environment wins
+  local conf=${DIBS_MAINT_CONF:-/etc/dibs/maint.conf} owner want mode line key value k
+  [ -e "$conf" ] || return 0
+  read -r owner mode < <(stat -L -c '%u %a' "$conf" 2>/dev/null) || owner=""
+  want=0
+  sandboxed && want=$(id -u)
+  if [ "$owner" != "$want" ] || [ $((8#${mode:-777} & 8#022)) -ne 0 ]; then
+    echo "$NAME: ignoring $conf, it must be owned by uid $want and writable only by its owner" >&2
+    return 0
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^[[:space:]]*DIBS_MAINT_([A-Z]+)=(.*)$ ]] || continue
+    key=${BASH_REMATCH[1]} value=${BASH_REMATCH[2]}
+    [[ " $KEYS " == *" $key "* ]] || continue
+    if [[ "$value" =~ ^\"(.*)\"$ ]] || [[ "$value" =~ ^\'(.*)\'$ ]]; then value=${BASH_REMATCH[1]}; fi
+    k=DIBS_MAINT_$key
+    [ -z "${!k+x}" ] || continue
+    printf -v "$k" '%s' "$value"
+  done < "$conf"
+}
+load_conf
+
+NOLOGIN=${DIBS_MAINT_NOLOGIN:-/run/nologin}
+MARK=${DIBS_MAINT_MARK:-/run/dibs-maint.active}     # nologin is ours, not an admin's
+STATE=${DIBS_MAINT_STATE:-/run/dibs-maint}
+WINDOWS=${DIBS_MAINT_WINDOWS:-/var/lib/dibs/maintenance}
+WARN=${DIBS_MAINT_WARN:-1440 60 15 5 1}
+EXEMPT=${DIBS_MAINT_EXEMPT:-sudo dibs-admins}
+LINGER=${DIBS_MAINT_LINGER:-/var/lib/systemd/linger}
+SLURM=${DIBS_MAINT_SLURM:-1}
+LOGOUT=${DIBS_MAINT_LOGOUT:-1}
+GRACE=${DIBS_MAINT_GRACE:-15}                       # seconds between logout and survivor check
+PAUSE=${DIBS_MAINT_PAUSE:-5}                        # seconds the start message shows before logout
+NOTIFY=${DIBS_MAINT_NOTIFY:-}
+CLI=${DIBS_MAINT_CLI:-dibs}
+HOST=$(hostname -s)
+
+say() {
+  logger -t "$NAME" -- "$*" 2>/dev/null || true
+  python3 - "$HOST: $*" <<'PY'
+import glob, os, sys
+line = ("\r\n\a*** " + sys.argv[1] + " ***\r\n").encode()
+pattern = os.environ.get("DIBS_MAINT_TTYS", "/dev/pts/[0-9]* /dev/tty[0-9]*")
+for dev in sorted({d for p in pattern.split() for d in glob.glob(p)}):
+    try:
+        if os.stat(dev).st_uid < 1000:      # root and system terminals
+            continue
+        fd = os.open(dev, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        continue
+    try:
+        os.write(fd, line)
+    except OSError:                         # full or gone: skip, never block
+        pass
+    finally:
+        os.close(fd)
+PY
+}
+
+minutes() {
+  local m=$1 h
+  if [ "$m" -lt 60 ]; then
+    [ "$m" = 1 ] && echo "1 minute" || echo "$m minutes"
+  elif [ "$m" -ge 2880 ] && [ $((m % 1440)) = 0 ]; then
+    echo "$((m / 1440)) days"
+  elif [ $((m % 60)) = 0 ]; then
+    h=$((m / 60))
+    [ "$h" = 1 ] && echo "1 hour" || echo "$h hours"
+  else
+    echo "$((m / 60)) hours $((m % 60)) minutes"
+  fi
+}
+clock() { date -d "@$1" '+%H:%M'; }
+until_of() {    # $1 time, $2 reference: HH:MM on the reference's day, else weekday HH:MM
+  if [ "$(date -d "@$1" +%F)" = "$(date -d "@$2" +%F)" ]; then clock "$1"; else date -d "@$1" '+%a %H:%M'; fi
+}
+stamp() { date -d "@$1" '+%Y-%m-%dT%H:%M:%S'; }
+
+ALLIDS=() WIDS=() WSTART=() WEND=() WWHY=()
+load() {   # valid, unexpired lines of the windows file into the arrays, skipped ones only in ALLIDS
+  local now=$1 line
+  ALLIDS=() WIDS=() WSTART=() WEND=() WWHY=()
+  [ -f "$WINDOWS" ] && [ ! -L "$WINDOWS" ] && [ -r "$WINDOWS" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^(0|[1-9][0-9]{0,11})\ (0|[1-9][0-9]{0,11})\ (0|[1-9][0-9]{0,11})\ ([^[:cntrl:]]+)$ ]] || continue
+    [ "${BASH_REMATCH[3]}" -gt "$now" ] && [ "${BASH_REMATCH[3]}" -gt "${BASH_REMATCH[2]}" ] || continue
+    ALLIDS+=("${BASH_REMATCH[1]}")
+    [ -e "$STATE/skip-${BASH_REMATCH[1]}" ] && continue
+    WIDS+=("${BASH_REMATCH[1]}") WSTART+=("${BASH_REMATCH[2]}") WEND+=("${BASH_REMATCH[3]}") WWHY+=("${BASH_REMATCH[4]//$'\xc2'[$'\x80'-$'\x9f']/}")
+  done < "$WINDOWS"
+}
+
+exempt() {   # $1 user: in one of the exempt groups
+  local g
+  for g in $(id -nG "$1" 2>/dev/null); do
+    case " $EXEMPT " in *" $g "*) return 0 ;; esac
+  done
+  return 1
+}
+
+warn() { say "maintenance starts in $(minutes "$1"). Save your work."; }
+
+nologin_text() {   # $1 start, $2 end, $3 reason
+  printf '%s is in maintenance until %s: %s. Logins are closed, try again later.\n' "$HOST" "$(until_of "$2" "$1")" "$3"
+}
+
+logout() {
+  local uid name job user
+  while read -r uid name _; do
+    [ "$uid" -ge 1000 ] || continue
+    exempt "$name" && continue
+    loginctl terminate-user "$name" 2>/dev/null || true
+  done < <(loginctl list-users --no-legend 2>/dev/null)
+  command -v squeue >/dev/null 2>&1 || return 0
+  while read -r job user; do
+    [ -n "$job" ] && [ "$user" != root ] || continue
+    scancel "$job" 2>/dev/null || true
+  done < <(squeue -h -t R -o '%A %u' 2>/dev/null)
+}
+
+survivors() {
+  local uid user pid comm gpu found=()
+  while read -r uid user pid comm; do
+    [ "$uid" -ge 1000 ] && [ "$uid" -lt 65534 ] || continue
+    exempt "$user" && continue
+    found+=("$user:$comm($pid)")
+  done < <(ps -eo uid=,user=,pid=,comm= 2>/dev/null)
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    gpu=$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null | tr '\n' ';')
+    [ -n "$gpu" ] && found+=("gpu: $gpu")
+  fi
+  [ ${#found[@]} -gt 0 ] || return 0
+  notify_admins "$HOST: still running after the maintenance logout: ${found[*]}"
+}
+
+notify_admins() {   # $1 text: one JSON object on the stdin of the notify command
+  local out
+  if [ -z "$NOTIFY" ]; then
+    logger -t "$NAME" -- "$1" 2>/dev/null || true
+    return 0
+  fi
+  out=$(python3 -c 'import json, sys
+print(json.dumps({"to": "admins", "subject": sys.argv[1], "text": sys.argv[2], "host": sys.argv[3]}))' \
+    "maintenance logout" "$1" "$HOST" | timeout 120 "$NOTIFY" 2>&1 >/dev/null) \
+    || logger -t "$NAME" -- "notify command failed: ${out:0:200}" 2>/dev/null || true
+}
+
+evict() {
+  [ "$LOGOUT" = 1 ] || return 0
+  logout
+  sleep "$GRACE"
+  survivors
+}
+
+slurm_sync() {   # $1 now: one reservation maint-ID per window
+  [ "$SLURM" = 1 ] && command -v scontrol >/dev/null 2>&1 || return 0
+  local now=$1 line name s e i k want
+  declare -A have_s have_e wanted
+  while read -r line; do
+    [[ "$line" =~ ReservationName=(maint-[0-9]+)\  ]] || continue
+    name=${BASH_REMATCH[1]}
+    [[ "$line" =~ \ StartTime=([^\ ]+) ]] && have_s[$name]=${BASH_REMATCH[1]}
+    [[ "$line" =~ \ EndTime=([^\ ]+) ]] && have_e[$name]=${BASH_REMATCH[1]}
+  done < <(scontrol show reservation -o 2>/dev/null)
+  for i in "${!WIDS[@]}"; do
+    name=maint-${WIDS[$i]}
+    wanted[$name]=1
+    s=$(stamp "${WSTART[$i]}") e=$(stamp "${WEND[$i]}")
+    if [ -z "${have_s[$name]:-}" ]; then
+      [ "${WSTART[$i]}" -le "$now" ] && s=now
+      scontrol create reservation ReservationName="$name" StartTime="$s" EndTime="$e" Nodes=ALL Users=root \
+        Flags=MAINT,IGNORE_JOBS >/dev/null 2>&1 || logger -t "$NAME" "creating reservation $name failed"
+    else
+      want=()
+      [ "${WSTART[$i]}" -gt "$now" ] && [ "${have_s[$name]}" != "$s" ] && want+=(StartTime="$s")
+      [ "${have_e[$name]:-}" != "$e" ] && want+=(EndTime="$e")
+      [ ${#want[@]} -eq 0 ] || scontrol update ReservationName="$name" "${want[@]}" >/dev/null 2>&1 \
+        || logger -t "$NAME" "updating reservation $name failed"
+    fi
+  done
+  for k in "${!have_s[@]}"; do
+    [ -n "${wanted[$k]:-}" ] || scontrol delete ReservationName="$k" >/dev/null 2>&1 \
+      || logger -t "$NAME" "deleting reservation $k failed"
+  done
+}
+
+warn_windows() {   # $1 now
+  local now=$1 i left m step f
+  for i in "${!WIDS[@]}"; do
+    [ "${WSTART[$i]}" -gt "$now" ] || continue
+    left=$((WSTART[i] - now)) step=""
+    for m in $(printf '%s\n' $WARN | sort -n); do
+      if [ "$left" -le $((m * 60)) ]; then step=$m; break; fi
+    done
+    [ -n "$step" ] || continue
+    f=$STATE/warned-${WIDS[$i]}
+    [ "$(cat "$f" 2>/dev/null || true)" = "${WSTART[$i]} $step" ] && continue
+    echo "${WSTART[$i]} $step" > "$f"
+    say "maintenance starts in $(minutes "$step") ($(clock "${WSTART[$i]}"), until $(until_of "${WEND[$i]}" "${WSTART[$i]}")): ${WWHY[$i]}. New logins close and everyone is logged out then. Save your work."
+  done
+}
+
+tick() {
+  local now i a=-1 held text f id
+  now=$(date +%s)
+  mkdir -p "$STATE"
+  load "$now"
+  slurm_sync "$now"
+  warn_windows "$now"
+  for i in "${!WIDS[@]}"; do
+    if [ "${WSTART[$i]}" -le "$now" ]; then a=$i; break; fi
+  done
+  held=$(cat "$MARK" 2>/dev/null || true)
+  if [ "$a" -ge 0 ]; then
+    text=$(nologin_text "${WSTART[$a]}" "${WEND[$a]}" "${WWHY[$a]}")
+    if [ "$held" != "${WIDS[$a]}" ]; then
+      echo "$text" > "$NOLOGIN"
+      echo "${WIDS[$a]}" > "$MARK"
+      say "maintenance has started and lasts until $(until_of "${WEND[$a]}" "$now"): ${WWHY[$a]}. Logins are closed and everyone is being logged out."
+      sleep "$PAUSE"
+      evict
+    elif [ "$(cat "$NOLOGIN" 2>/dev/null)" != "$text" ]; then
+      echo "$text" > "$NOLOGIN"
+      say "maintenance now lasts until $(until_of "${WEND[$a]}" "$now"): ${WWHY[$a]}."
+    fi
+  elif [ -n "$held" ]; then
+    reopen
+  fi
+  for f in "$STATE"/warned-* "$STATE"/skip-*; do
+    [ -e "$f" ] || continue
+    id=${f##*-}
+    [[ " ${ALLIDS[*]:-} " == *" $id "* ]] || rm -f "$f"
+  done
+}
+
+lingering_managers() {
+  [ "$LOGOUT" = 1 ] || return 0
+  local f
+  for f in "$LINGER"/*; do
+    [ -e "$f" ] || continue
+    systemctl start --no-block "user@$(id -u "${f##*/}").service" 2>/dev/null || true
+  done
+}
+
+reopen() {
+  rm -f "$NOLOGIN" "$MARK"
+  lingering_managers
+  say "maintenance is over. Logins are open again."
+}
+
+boot() {
+  local now i
+  now=$(date +%s)
+  load "$now"
+  for i in "${!WIDS[@]}"; do
+    if [ "${WSTART[$i]}" -le "$now" ]; then
+      nologin_text "${WSTART[$i]}" "${WEND[$i]}" "${WWHY[$i]}" > "$NOLOGIN"
+      echo boot > "$MARK"
+      return
+    fi
+  done
+}
+
+end() {   # $1 --force or empty
+  local held now i when=""
+  held=$(cat "$MARK" 2>/dev/null || true)
+  if [[ "$held" =~ ^[0-9]+$ ]]; then
+    now=$(date +%s)
+    load "$now"
+    if [ "${1:-}" != --force ]; then
+      for i in "${!WIDS[@]}"; do
+        [ "${WIDS[$i]}" = "$held" ] && when=" until $(until_of "${WEND[$i]}" "$now")"
+      done
+      echo "$NAME: window $held is scheduled$when, end it with $CLI maint end $held, or $NAME end --force when the dashboard is down" >&2
+      return 1
+    fi
+    mkdir -p "$STATE"
+    : > "$STATE/skip-$held"
+  fi
+  reopen
+}
+
+status() {
+  local now i f s m next=""
+  now=$(date +%s)
+  load "$now"
+  if [ -e "$NOLOGIN" ]; then echo "logins: closed"; sed 's/^/  /' "$NOLOGIN"; else echo "logins: open"; fi
+  for i in "${!WIDS[@]}"; do
+    if [ "${WSTART[$i]}" -le "$now" ]; then
+      echo "window: ${WIDS[$i]} active until $(until_of "${WEND[$i]}" "$now"): ${WWHY[$i]}"
+    elif [ -z "$next" ]; then
+      next="${WIDS[$i]} starts $(date -d "@${WSTART[$i]}" '+%a %Y-%m-%d %H:%M'), until $(until_of "${WEND[$i]}" "${WSTART[$i]}"): ${WWHY[$i]}"
+    fi
+  done
+  echo "next:   ${next:-none}"
+  for f in "$STATE"/warned-*; do
+    [ -e "$f" ] || continue
+    read -r s m < "$f"
+    echo "warned: window ${f##*-} at ${m:-?} minutes before $(date -d "@${s:-0}" '+%a %H:%M')"
+  done
+}
+
+root() {
+  sandboxed && return 0
+  [ "$(id -u)" = 0 ] || { echo "$NAME: run as root" >&2; exit 1; }
+}
+
+case "${1:-}" in
+  tick)   root; tick ;;
+  boot)   root; boot ;;
+  end)    root
+          case "${2:-}" in
+            ""|--force) end "${2:-}" ;;
+            *) echo "usage: $NAME end [--force]" >&2; exit 2 ;;
+          esac ;;
+  warn)   root; [[ "${2:-}" =~ ^[0-9]+$ ]] || { echo "usage: $NAME warn MINUTES" >&2; exit 2; }; warn "$2" ;;
+  say)    root; shift; [ $# -gt 0 ] || { echo "usage: $NAME say TEXT" >&2; exit 2; }; say "$*" ;;
+  status) status ;;
+  *)      sed -n '3,25p' "$0" | sed -e 's/^# \{0,1\}//' -e "s/dibs-maint/$NAME/g" -e "s/dibs maint/$CLI maint/g"; exit 2 ;;
+esac

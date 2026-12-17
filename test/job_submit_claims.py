@@ -1,0 +1,413 @@
+"""Claim length tests for slurm/job_submit.lua, run in liblua 5.4."""
+
+import ctypes
+import ctypes.util
+import inspect
+import os
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+PLUGIN = Path(__file__).resolve().parent.parent / "slurm" / "job_submit.lua"
+LIBLUA = ctypes.util.find_library("lua5.4") or "liblua5.4.so.0"
+ME, OTHER, DASHBOARD = 1001, 1002, 990
+HOST = "box1"
+HOUR = 3600
+
+SLURM = """
+LOG = {}
+slurm = {NO_VAL = 4294967294, NO_VAL64 = 18446744073709551614, INFINITE = 4294967295,
+         SUCCESS = 0, ERROR = -1, log_user = function(msg) table.insert(LOG, msg) end}
+PARTS = {commons = {flag_default = 1, default_time = 60}, reserved = {flag_default = 0, default_time = 60}}
+"""
+
+
+def lua(script):
+    """The string a Lua chunk returns, raising on a Lua error."""
+    lib = ctypes.CDLL(LIBLUA)
+    lib.luaL_newstate.restype = ctypes.c_void_p
+    lib.luaL_openlibs.argtypes = [ctypes.c_void_p]
+    lib.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.lua_pcallk.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.lua_tolstring.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    lib.lua_tolstring.restype = ctypes.c_char_p
+    lib.lua_close.argtypes = [ctypes.c_void_p]
+    state = lib.luaL_newstate()
+    try:
+        lib.luaL_openlibs(state)
+        if lib.luaL_loadstring(state, script.encode()) or lib.lua_pcallk(state, 0, 1, 0, None, None):
+            raise RuntimeError(lib.lua_tolstring(state, -1, None).decode())
+        return lib.lua_tolstring(state, -1, None).decode()
+    finally:
+        lib.lua_close(state)
+
+
+def conf(tmp, **over):
+    """Write tmp/submit.conf with the test values, a None override drops the key, and return its path."""
+    values = {
+        "pool_gb": "88",
+        "booking_max": "7-00:00:00",
+        "claim_max": "03:00:00",
+        "slurm_uid": "64030",
+        "dashboard_uid": str(DASHBOARD),
+        "claim_caps": str(tmp / "claim-caps"),
+        "maintenance": str(tmp / "maintenance"),
+        "host": HOST,
+    }
+    values.update(over)
+    path = tmp / "submit.conf"
+    path.write_text("# test settings\n" + "".join(f"{k} = {v}\n" for k, v in values.items() if v is not None))
+    return path
+
+
+def plugin(tmp, **over):
+    """The plugin source, with DIBS_SUBMIT_CONF pointing at a submit.conf written for the test."""
+    os.environ["DIBS_SUBMIT_CONF"] = str(conf(tmp, **over))
+    return PLUGIN.read_text()
+
+
+def submit(tmp, time_limit, uid=ME, caps=None, begin=None, comment="gpu:8", partition="commons", full=False):
+    """(rc, time limit, user messages) of a commons job submitted by uid, the 8 GB claim by default."""
+    if caps is not None:
+        (tmp / "claim-caps").write_text(caps)
+    limit = "nil" if time_limit is None else time_limit
+    extra = "" if begin is None else f", begin_time = {begin}"
+    out = lua(
+        plugin(tmp)
+        + SLURM
+        + f"""
+local job = {{partition = "{partition}", comment = "{comment}", time_limit = {limit}{extra}}}
+local rc = slurm_job_submit(job, PARTS, {uid})
+return rc .. "|" .. tostring(job.time_limit) .. "|" .. table.concat(LOG, ";")
+"""
+    )
+    rc, limit, log = out.split("|", 2)
+    return int(rc), int(limit) if limit != "nil" else None, log
+
+
+def windows(tmp, *lines):
+    (tmp / "maintenance").write_text("".join(line + "\n" for line in lines))
+
+
+def stamp(t):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(t))
+
+
+def modify(tmp, time_limit, uid=ME, owner=ME, caps=None, rec_limit=60):
+    """(rc, user messages) of a TimeLimit change on owner's running 8 GB claim by uid."""
+    if caps is not None:
+        (tmp / "claim-caps").write_text(caps)
+    out = lua(
+        plugin(tmp)
+        + SLURM
+        + f"""
+local rec = {{partition = "commons", comment = "gpu:8", time_limit = {rec_limit}, start_time = {int(time.time())}, job_state = 1, user_id = {owner}}}
+local rc = slurm_job_modify({{time_limit = {time_limit}}}, rec, PARTS, {uid})
+return rc .. "|" .. table.concat(LOG, ";")
+"""
+    )
+    rc, log = out.split("|")
+    return int(rc), log
+
+
+def test_claim_without_time_gets_its_owners_cap(tmp_path):
+    rc, limit, log = submit(tmp_path, None, caps=f"{OTHER} 360\n{ME} 165\n")
+    assert (rc, limit) == (0, 165)
+    assert log == "your claims run at most 02:45:00 right now, --time set to that"
+
+
+def test_claim_over_its_cap_is_cut_to_it(tmp_path):
+    rc, limit, log = submit(tmp_path, 360, caps=f"{ME} 165\n")
+    assert (rc, limit) == (0, 165)
+    assert log == "your claims run at most 02:45:00 right now, --time cut to that"
+
+
+def test_claim_within_its_cap_keeps_its_time(tmp_path):
+    assert submit(tmp_path, 120, caps=f"{ME} 165\n") == (0, 120, "")
+
+
+def test_good_record_allows_six_hour_claims(tmp_path):
+    assert submit(tmp_path, 360, caps=f"{ME} 360\n") == (0, 360, "")
+
+
+def test_user_without_a_record_gets_the_default(tmp_path):
+    assert submit(tmp_path, 240, caps=f"{OTHER} 60\n")[:2] == (0, 180)
+    assert submit(tmp_path, None)[:2] == (0, 180)
+
+
+def test_missing_caps_file_falls_back_to_the_default(tmp_path):
+    assert submit(tmp_path, 240)[:2] == (0, 180)
+    assert submit(tmp_path, 120)[:2] == (0, 120)
+
+
+def test_garbled_caps_lines_are_skipped(tmp_path):
+    assert submit(tmp_path, 240, caps=f"junk\n{ME} x\n{ME} 165\n")[:2] == (0, 165)
+
+
+def test_longer_claim_than_the_cap_is_refused_on_modify(tmp_path):
+    rc, log = modify(tmp_path, 200, caps=f"{ME} 165\n")
+    assert rc == -1 and log == "your claims allow --time up to 02:45:00 right now, claim again when it ends"
+    assert modify(tmp_path, 165, caps=f"{ME} 165\n") == (0, "")
+
+
+def test_modify_uses_the_owners_cap_and_lets_the_dashboard_through(tmp_path):
+    caps = f"{ME} 165\n{OTHER} 360\n"
+    assert modify(tmp_path, 300, owner=OTHER, uid=OTHER, caps=caps) == (0, "")
+    assert modify(tmp_path, 300, uid=DASHBOARD, caps=caps) == (0, "")
+
+
+def test_claim_running_into_a_window_is_cut_to_end_before_it(tmp_path):
+    now = int(time.time())
+    windows(tmp_path, f"7 {now + 2 * HOUR + 30} {now + 4 * HOUR} kernel update")
+    assert submit(tmp_path, 90, caps=f"{ME} 360\n") == (0, 90, "")
+    rc, limit, log = submit(tmp_path, 180, caps=f"{ME} 360\n")
+    assert (rc, limit) == (0, 118)
+    assert log == (
+        f"{HOST} goes down for maintenance from {stamp(now + 2 * HOUR + 30)} until "
+        f"{stamp(now + 4 * HOUR)}: kernel update, --time cut to 01:58:00 so the claim ends before it"
+    )
+
+
+def test_claim_inside_a_window_is_refused(tmp_path):
+    now = int(time.time())
+    windows(tmp_path, f"7 {now - HOUR} {now + HOUR} kernel update")
+    rc, _, log = submit(tmp_path, 60)
+    assert rc == -1
+    assert log == (
+        f"{HOST} is down for maintenance from {stamp(now - HOUR)} until {stamp(now + HOUR)}: "
+        "kernel update, claim after it ends"
+    )
+
+
+def test_claim_with_under_five_minutes_before_a_window_is_refused(tmp_path):
+    now = int(time.time())
+    windows(tmp_path, f"7 {now + 240} {now + HOUR} disk swap")
+    rc, _, log = submit(tmp_path, 60)
+    assert rc == -1 and "disk swap" in log and "less than 5 minutes remain" in log
+    windows(tmp_path, f"7 {now + 450} {now + HOUR} disk swap")
+    rc, limit, _ = submit(tmp_path, 60)
+    assert (rc, limit) == (0, 5)
+
+
+def test_future_begin_time_decides_which_window_a_claim_meets(tmp_path):
+    now = int(time.time())
+    windows(tmp_path, f"7 {now + 2 * HOUR} {now + 4 * HOUR} kernel update")
+    assert submit(tmp_path, 60, begin=now + 5 * HOUR)[:2] == (0, 60)
+    rc, _, log = submit(tmp_path, 60, begin=now + 3 * HOUR)
+    assert rc == -1 and "is down for maintenance" in log
+    rc, limit, _ = submit(tmp_path, 120, begin=now + HOUR + 1770)
+    assert (rc, limit) == (0, 28)
+
+
+def test_missing_and_empty_windows_files_change_nothing(tmp_path):
+    assert submit(tmp_path, 120) == (0, 120, "")
+    windows(tmp_path)
+    assert submit(tmp_path, 120) == (0, 120, "")
+
+
+def test_malformed_and_expired_window_lines_are_ignored(tmp_path):
+    now = int(time.time())
+    windows(
+        tmp_path,
+        "junk",
+        "7 x y z",
+        f"8 {now + HOUR}",
+        f"9 {now - 2 * HOUR} {now - HOUR} done",
+        f"10 {now - 2 * HOUR} {now} ended just now",
+        f"11 {now + HOUR} {now + 2 * HOUR}",
+    )
+    assert submit(tmp_path, 120) == (0, 120, "")
+
+
+def test_window_after_the_cap_clamp_applies_to_the_capped_time(tmp_path):
+    now = int(time.time())
+    windows(tmp_path, f"7 {now + 2 * HOUR + 630} {now + 4 * HOUR} kernel update")
+    rc, limit, log = submit(tmp_path, 360, caps=f"{ME} 165\n")
+    assert (rc, limit) == (0, 128)
+    assert log.startswith("your claims run at most 02:45:00 right now, --time cut to that;")
+    assert submit(tmp_path, 360, caps=f"{ME} 90\n")[:2] == (0, 90)
+
+
+def test_commons_job_running_into_a_window_gets_a_notice(tmp_path):
+    now = int(time.time())
+    windows(tmp_path, f"7 {now + HOUR} {now + 3 * HOUR} kernel update")
+    rc, limit, log = submit(tmp_path, 180, comment="", partition="commons")
+    assert (rc, limit) == (0, 180)
+    assert log == (
+        f"this job would run into maintenance 7 from {stamp(now + HOUR)} to {stamp(now + 3 * HOUR)}: "
+        f"kernel update, Slurm holds it until {stamp(now + 3 * HOUR)} unless --time is shortened"
+    )
+    assert submit(tmp_path, 30, comment="")[2] == ""
+
+
+def test_job_without_time_uses_the_partition_default_for_the_notice(tmp_path):
+    now = int(time.time())
+    windows(tmp_path, f"7 {now + 1800} {now + 3 * HOUR} kernel update")
+    rc, limit, log = submit(tmp_path, None, comment="")
+    assert rc == 0 and limit is None
+    assert "would run into maintenance 7" in log
+
+
+def test_reserved_job_running_into_a_window_gets_a_notice(tmp_path):
+    now = int(time.time())
+    windows(tmp_path, f"7 {now + 1800} {now + 3 * HOUR} kernel update")
+    out = lua(
+        plugin(tmp_path)
+        + SLURM
+        + """
+local job = {partition = "reserved", tres_per_node = "gres:shard:8", time_limit = 120}
+local rc = slurm_job_submit(job, PARTS, 1001)
+return rc .. "|" .. table.concat(LOG, ";")
+"""
+    )
+    assert out.startswith("0|this job would run into maintenance 7")
+
+
+def test_claim_extension_into_a_window_is_refused_on_modify(tmp_path):
+    now = int(time.time())
+    windows(tmp_path, f"7 {now + 2 * HOUR} {now + 4 * HOUR} kernel update")
+    caps = f"{ME} 360\n"
+    rc, log = modify(tmp_path, 150, caps=caps)
+    assert rc == -1
+    assert log == (
+        f"a longer --time would run into maintenance 7 from {stamp(now + 2 * HOUR)} until "
+        f"{stamp(now + 4 * HOUR)}: kernel update, keep it shorter or claim again after it ends"
+    )
+    assert modify(tmp_path, 100, caps=caps) == (0, "")
+    assert modify(tmp_path, 50, caps=caps, rec_limit=60) == (0, "")
+
+
+def test_privileged_uids_extend_through_a_window(tmp_path):
+    now = int(time.time())
+    windows(tmp_path, f"7 {now + 2 * HOUR} {now + 4 * HOUR} kernel update")
+    caps = f"{ME} 360\n"
+    assert modify(tmp_path, 300, uid=DASHBOARD, caps=caps) == (0, "")
+    assert modify(tmp_path, 300, uid=0, caps=caps) == (0, "")
+
+
+def load_error(tmp, **over):
+    """The Lua error raised while loading the plugin with these submit.conf overrides."""
+    try:
+        lua(plugin(tmp, **over) + "return 'loaded'")
+    except RuntimeError as e:
+        return str(e)
+    raise AssertionError("plugin loaded")
+
+
+def test_missing_submit_conf_names_the_file(tmp_path):
+    os.environ["DIBS_SUBMIT_CONF"] = str(tmp_path / "absent.conf")
+    try:
+        lua(PLUGIN.read_text() + "return 'loaded'")
+    except RuntimeError as e:
+        assert str(tmp_path / "absent.conf") in str(e)
+    else:
+        raise AssertionError("plugin loaded")
+
+
+def test_missing_key_names_the_file_and_the_key(tmp_path):
+    for key in (
+        "pool_gb",
+        "booking_max",
+        "claim_max",
+        "slurm_uid",
+        "dashboard_uid",
+        "claim_caps",
+        "maintenance",
+        "host",
+    ):
+        err = load_error(tmp_path, **{key: None})
+        assert str(tmp_path / "submit.conf") in err and key in err
+
+
+def test_malformed_number_names_the_file_and_the_key(tmp_path):
+    for key, bad in (
+        ("pool_gb", "88GB"),
+        ("slurm_uid", "x"),
+        ("dashboard_uid", "-1"),
+        ("claim_max", "3h"),
+        ("booking_max", "7-00:00"),
+    ):
+        err = load_error(tmp_path, **{key: bad})
+        assert str(tmp_path / "submit.conf") in err and key in err and bad in err
+
+
+def test_comments_and_spacing_in_submit_conf_are_tolerated(tmp_path):
+    path = conf(tmp_path)
+    path.write_text(
+        "# first\n\n  pool_gb=16  \n"
+        + "".join(line for line in path.read_text().splitlines(keepends=True) if not line.startswith(("#", "pool_gb")))
+    )
+    os.environ["DIBS_SUBMIT_CONF"] = str(path)
+    out = lua(
+        PLUGIN.read_text()
+        + SLURM
+        + """
+local job = {partition = "commons", comment = "gpu:17", time_limit = 60}
+return slurm_job_submit(job, PARTS, 1001) .. "|" .. table.concat(LOG, ";")
+"""
+    )
+    assert out == "-1|--comment=gpu:17 is outside 1 to 16 GB"
+
+
+def test_cli_name_defaults_to_dibs_and_follows_the_setting(tmp_path):
+    def hint(**over):
+        out = lua(
+            plugin(tmp_path, **over)
+            + SLURM
+            + """
+local job = {partition = "commons", tres_per_node = "gpu:1"}
+slurm_job_submit(job, PARTS, 1001)
+return table.concat(LOG, ";")
+"""
+        )
+        return out
+
+    assert hint() == "commons takes no --gres=gpu, use dibs claim for GPU memory now, dibs book to reserve it ahead"
+    assert hint(cli_name="mygpu") == (
+        "commons takes no --gres=gpu, use mygpu claim for GPU memory now, mygpu book to reserve it ahead"
+    )
+
+
+def test_huge_numbers_are_refused_with_a_message(tmp_path):
+    rc, _, log = submit(tmp_path, 60, comment="gpu:" + "9" * 20)
+    assert rc != 0 and "is outside 1 to 88 GB" in log
+    windows(tmp_path, f"1 {'9' * 20} {'9' * 21} far away")
+    assert submit(tmp_path, 120) == (0, 120, "")
+
+
+def test_terminal_escapes_reach_nobody(tmp_path):
+    for comment in ("x\u009b31m", "x\\27[2J"):
+        rc, _, log = submit(tmp_path, 60, comment=comment)
+        assert rc != 0 and "control characters" in log, comment
+    now = int(time.time())
+    windows(tmp_path, f"3 {now - 60} {now + HOUR} a\x1b]0;b\u009dc")
+    rc, _, log = submit(tmp_path, 60)
+    assert rc != 0 and "a?]0;b?c" in log
+
+
+if __name__ == "__main__":
+    tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
+    failed = 0
+    for name, fn in tests:
+        try:
+            if "tmp_path" in inspect.signature(fn).parameters:
+                with tempfile.TemporaryDirectory() as tmp:
+                    fn(Path(tmp))
+            else:
+                fn()
+            print("ok  ", name)
+        except Exception:
+            failed += 1
+            traceback.print_exc()
+            print("FAIL", name)
+    print(f"{len(tests) - failed} passed, {failed} failed")
+    sys.exit(1 if failed else 0)

@@ -1,0 +1,8 @@
+[Unit]
+Description=Deliver dibs notices
+StartLimitIntervalSec=0
+[Service]
+Type=oneshot
+StateDirectory=dibs-outbox
+EnvironmentFile=/etc/dibs/outbox.env
+ExecStart=/usr/local/sbin/dibs-outbox $DIBS_OUTBOX_ARGS

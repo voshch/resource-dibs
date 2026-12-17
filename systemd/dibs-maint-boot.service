@@ -1,0 +1,9 @@
+[Unit]
+Description=Close logins at boot while a maintenance window runs
+After=systemd-user-sessions.service
+Before=ssh.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dibs-maint boot
+[Install]
+WantedBy=multi-user.target

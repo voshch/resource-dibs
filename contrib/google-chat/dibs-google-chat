@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Pass approve, protected, deny and maintenance commands typed in the alerts Chat space to the dashboard as root.
+
+Reads the space behind NOTIFY_WEBHOOK_URL as NOTIFY_GOOGLE_SUBJECT through the
+Chat API (domain-wide delegation, chat.messages.readonly), names each human
+sender's login through the sender command and drops one inbox file per command
+for the dashboard, which checks that the sender is an admin. Settings come from
+/etc/dibs/google-chat.conf.
+"""
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+
+CONF = "/etc/dibs/google-chat.conf"
+INBOX = "/var/spool/dibs/inbox"
+STATE = "/var/lib/dibs-google-chat/state.json"
+SA_KEY = "/etc/dibs/google-chat-sa.json"
+SENDER_TIMEOUT_S = 60
+NOTIFY_TIMEOUT_S = 120
+CHAT_SCOPES = ["https://www.googleapis.com/auth/chat.messages.readonly"]
+CHAT = "https://chat.googleapis.com/v1"
+OVERLAP_S = 120
+ALERT_AFTER_S = 900
+MAX_PAGES = 10
+REASON_MAX = 500
+COMMAND = re.compile(r"^\s*(approve|protected|deny|decline)\s+#?(\d{1,10})(?:\s+(.*))?$", re.I | re.S)
+MAINT_ID = re.compile(r"^(?:maint|maintenance)\s+(cancel|end)\s+#?(\d{1,10})$", re.I)
+MAINT = re.compile(r"^(?:maint|maintenance)\s+(.{1,100}?)\s+for\s+(\S+)(?:\s+(.*))?$", re.I)
+OVERLAPPING = re.compile(r"(?:^|\s)cancel\s+overlapping$", re.I)
+SPACE_PATH = re.compile(r"^/v1/(spaces/[A-Za-z0-9_-]+)/messages$")
+ACTIONS = {"approve": "approve", "protected": "protect", "deny": "deny", "decline": "deny"}
+STAMP = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)$")
+
+
+def load_conf(path):
+    conf = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                m = re.match(r'^\s*([A-Z_]+)=(?:"([^"]*)"|\'([^\']*)\'|(\S*))\s*$', line)
+                if m:
+                    conf[m.group(1)] = m.group(2) or m.group(3) or m.group(4) or ""
+    except OSError:
+        pass
+    return conf
+
+
+def space_of(webhook_url):
+    """The spaces/<id> name a Chat webhook URL posts to, None for any other URL."""
+    parts = urllib.parse.urlsplit(webhook_url or "")
+    if parts.scheme != "https" or parts.hostname != "chat.googleapis.com":
+        return None
+    m = SPACE_PATH.match(parts.path)
+    return m.group(1) if m else None
+
+
+def parse_stamp(text):
+    """Seconds since the epoch of an RFC 3339 time, None when malformed."""
+    m = STAMP.match(text or "")
+    if not m:
+        return None
+    frac = (m.group(2) or "0")[:6].ljust(6, "0")
+    zone = "+00:00" if m.group(3) == "Z" else m.group(3)
+    return dt.datetime.fromisoformat(f"{m.group(1)}.{frac}{zone}").timestamp()
+
+
+def format_stamp(ts):
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def parse_command(text):
+    """The inbox fields of an approve, protected, deny or maintenance line, None for other chatter."""
+    m = COMMAND.match(text or "")
+    if m:
+        reason = " ".join((m.group(3) or "").split())[:REASON_MAX]
+        return {"action": ACTIONS[m.group(1).lower()], "id": int(m.group(2)), "reason": reason}
+    line = " ".join((text or "").split())
+    m = MAINT_ID.match(line)
+    if m:
+        return {"action": "maint_" + m.group(1).lower(), "id": int(m.group(2)), "reason": ""}
+    m = MAINT.match(line)
+    if m:
+        reason = m.group(3) or ""
+        overlapping = OVERLAPPING.search(reason)
+        if overlapping:
+            reason = reason[: overlapping.start()]
+        return {
+            "action": "maint",
+            "from": m.group(1),
+            "for": m.group(2),
+            "reason": reason.strip()[:REASON_MAX],
+            "cancel_overlapping": bool(overlapping),
+        }
+    return None
+
+
+def commands(messages, seen):
+    """(message name, created, sender id, command) per new human command, oldest first."""
+    out = []
+    for msg in messages:
+        name, sender = msg.get("name"), msg.get("sender") or {}
+        created = parse_stamp(msg.get("createTime"))
+        if not isinstance(name, str) or name in seen or created is None:
+            continue
+        if sender.get("type") != "HUMAN" or not str(sender.get("name", "")).startswith("users/"):
+            continue
+        cmd = parse_command(msg.get("text"))
+        if cmd:
+            out.append((name, created, sender["name"].removeprefix("users/"), cmd))
+    return sorted(out, key=lambda c: c[1])
+
+
+def advance(state, messages, now):
+    """The state after messages: the newest time listed and the names inside the overlap window."""
+    seen = dict(state.get("seen") or {})
+    since = state.get("since", now)
+    for msg in messages:
+        created = parse_stamp(msg.get("createTime"))
+        if isinstance(msg.get("name"), str) and created is not None:
+            seen[msg["name"]] = created
+            since = max(since, created)
+    return {
+        "since": since,
+        "seen": {k: v for k, v in seen.items() if v > since - OVERLAP_S},
+        "error": state.get("error"),
+    }
+
+
+def failed(state, error, now):
+    """The state after a failed poll and the one notice of a failure older than ALERT_AFTER_S, else None."""
+    since = state.get("failing_since") or now
+    notice = None
+    if not state.get("alerted") and now - since >= ALERT_AFTER_S:
+        notice = f"dibs-google-chat cannot read approvals from Chat for {round((now - since) / 60)} min: {error}"
+    return dict(state, error=error, failing_since=since, alerted=bool(state.get("alerted") or notice)), notice
+
+
+def write_entry(inbox, entry):
+    name = f"{time.time_ns()}-{os.getpid()}.json"
+    tmp = os.path.join(inbox, f".{name}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        json.dump(entry, f)
+    os.rename(tmp, os.path.join(inbox, name))
+
+
+def load_state(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("since"), (int, float)) else None
+
+
+def save_state(path, state):
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, path)
+
+
+class Google:
+    """Chat calls as the delegated admin."""
+
+    def __init__(self, key, subject):
+        from google.auth.transport.requests import AuthorizedSession
+        from google.oauth2 import service_account
+
+        creds = service_account.Credentials.from_service_account_file(key, scopes=CHAT_SCOPES, subject=subject)
+        self.chat = AuthorizedSession(creds)
+
+    def messages(self, space, since):
+        out, token = [], None
+        for _ in range(MAX_PAGES):
+            params = {"pageSize": 100, "filter": f'createTime > "{format_stamp(since)}"'}
+            if token:
+                params["pageToken"] = token
+            r = self.chat.get(f"{CHAT}/{space}/messages", params=params, timeout=20)
+            if r.status_code != 200:
+                raise RuntimeError(f"Chat API {r.status_code}: {r.text.strip()[:500]}")
+            data = r.json()
+            out += data.get("messages") or []
+            token = data.get("nextPageToken")
+            if not token:
+                break
+        return out
+
+
+class Senders:
+    """Google user ids to POSIX logins from the sender command, run at most once per poll."""
+
+    def __init__(self, command):
+        self.command = command
+        self.logins = {}
+        self.refetched = False
+
+    def start_poll(self):
+        self.refetched = False
+
+    def fetch(self):
+        if not self.command:
+            raise RuntimeError("no sender command configured")
+        res = subprocess.run([self.command], capture_output=True, text=True, timeout=SENDER_TIMEOUT_S, check=False)
+        if res.returncode != 0:
+            raise RuntimeError(f"Sender command exit {res.returncode}: {res.stderr.strip()[:300]}")
+        doc = json.loads(res.stdout)
+        if not isinstance(doc, dict):
+            raise RuntimeError("Sender command did not print a JSON object")
+        self.logins = {str(k): v or None for k, v in doc.items()}
+
+    def login(self, user_id):
+        """The sender's login, None when the sender command gives them none."""
+        if user_id not in self.logins and not self.refetched:
+            self.refetched = True
+            self.fetch()
+        if user_id not in self.logins:
+            raise RuntimeError(f"Sender command has no user {user_id}")
+        return self.logins[user_id]
+
+
+def notify(command, text):
+    """Hand text to the admins through the notify command, stderr when there is none."""
+    if not command:
+        print(text, file=sys.stderr)
+        return
+    msg = {"to": "admins", "subject": "dibs-google-chat", "text": text, "host": socket.gethostname().split(".")[0]}
+    res = subprocess.run(
+        [command], input=json.dumps(msg), capture_output=True, text=True, timeout=NOTIFY_TIMEOUT_S, check=False
+    )
+    if res.returncode != 0:
+        print(f"notify command exit {res.returncode}: {res.stderr.strip()[:200]}", file=sys.stderr)
+
+
+def poll(google, senders, space, state, now, inbox):
+    """Drop an inbox entry per new command, returning the next state."""
+    senders.start_poll()
+    messages = google.messages(space, state["since"] - OVERLAP_S)
+    seen = state.setdefault("seen", {})
+    for name, created, user_id, cmd in commands(messages, seen):
+        login = senders.login(user_id)
+        if login is None:
+            print(f"{name}: sender {user_id} has no login, ignored", file=sys.stderr)
+        else:
+            write_entry(inbox, {"user": login, **cmd})
+            print(f"{login}: {cmd['action']} {cmd.get('id', cmd.get('from'))}")
+        seen[name] = created
+    return advance(state, messages, now)
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Pass approve, protected, deny and maintenance commands from the alerts "
+        "Chat space to the dashboard."
+    )
+    ap.add_argument("--conf", default=CONF, help="file of NOTIFY_* settings")
+    ap.add_argument("--sender-command", default="", help="executable printing a JSON object of Google user id to login")
+    ap.add_argument("--notify-command", default="", help="executable that takes one JSON notice on stdin")
+    ap.add_argument("--inbox", default=INBOX)
+    ap.add_argument("--state", default=STATE)
+    args = ap.parse_args()
+    conf = load_conf(args.conf)
+    space = space_of(conf.get("NOTIFY_WEBHOOK_URL"))
+    if space is None:
+        print("NOTIFY_WEBHOOK_URL is no Google Chat webhook, nothing to read")
+        return 0
+    now = time.time()
+    state = load_state(args.state)
+    if state is None:
+        save_state(args.state, {"since": now, "seen": {}, "error": None})
+        print(f"first run, commands from {format_stamp(now)} on are read")
+        return 0
+    try:
+        google = Google(conf.get("NOTIFY_SA_KEY", SA_KEY), conf["NOTIFY_GOOGLE_SUBJECT"])
+        senders = Senders(args.sender_command)
+        new = poll(google, senders, space, state, now, args.inbox)
+        new["error"] = None
+    except Exception as e:
+        error = f"{type(e).__name__}: {e}"
+        print(error, file=sys.stderr)
+        state, notice = failed(state, error, now)
+        if notice:
+            notify(args.notify_command, notice)
+        save_state(args.state, state)
+        return 1
+    if state.get("alerted"):
+        notify(args.notify_command, "dibs-google-chat reads approvals from Chat again")
+    save_state(args.state, new)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

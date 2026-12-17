@@ -1,0 +1,8 @@
+[Unit]
+Description=Pass approve and deny commands from a Google Chat space to dibs
+After=network-online.target
+[Service]
+Type=oneshot
+StateDirectory=dibs-google-chat
+TimeoutStartSec=120
+ExecStart=/usr/local/sbin/dibs-google-chat --sender-command /usr/local/sbin/dibs-chat-senders

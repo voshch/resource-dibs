@@ -1,0 +1,3362 @@
+#!/usr/bin/env python3
+"""dibs-dashboard: the Server Dashboard API and page, with GPU reservations, booking approvals, host load and uptime.
+
+Serves /api/v1 as JSON on a unix socket and on TCP (loopback, and the mesh when tailscale is on) and
+names every caller from peer credentials or tailscale whois. Claims and
+bookings are planned for the CLI to submit and then registered, or submitted
+as a mesh caller through sudo sbatch, and each is placed on a card by worst
+fit. Bookings are released or cancelled as a Slurm operator. A loop places
+claims that came without a card, cancels bookings nobody approved before their
+start and announces new ones to the admins. Admins schedule maintenance
+windows that refuse or trim the claims and bookings across them.
+"""
+
+import argparse
+import datetime as dt
+import decimal
+import grp
+import ipaddress
+import json
+import logging
+import math
+import os
+import pwd
+import re
+import shlex
+import shutil
+import socket
+import socketserver
+import stat
+import struct
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+log = logging.getLogger("dibs-dashboard")
+
+DEFAULTS = {
+    "port": 8470,
+    "listen": "127.0.0.1",
+    "socket": "/run/dibs/api.sock",
+    "state": "/run/dibs-watchdog/state.json",
+    "cards": [{"device": "/dev/nvidia0", "pool_mib": 90112}],
+    "claim_max_s": 10800,
+    "booking_max_s": 604800,
+    "logins": "",
+    "admin_users": [],
+    "admin_tags": [],
+    "proxy_users": [],
+    "groups": {"users": ["dibs-users"], "mesh": ["dibs-users"], "admins": ["dibs-admins"]},
+    "allowed_hosts": ["localhost", "127.0.0.1", "[::1]"],
+    "dashboard_url": "",
+    "disks": ["/"],
+    "page": "/usr/local/share/dibs/index.html",
+    "db": "dibs",
+    "db_socket": "/run/mysqld/mysqld.sock",
+    "slurm": True,
+    "tailscale": False,
+    "announced": "/var/lib/dibs/announced.json",
+    "guarantees": "/var/lib/dibs/guarantees.json",
+    "maintenance": "/var/lib/dibs/maintenance",
+    "maintenance_store": "/var/lib/dibs/maintenance.json",
+    "claim_caps": "/var/lib/dibs/claim-caps",
+    "outbox": "/var/spool/dibs/outbox",
+    "outbox_tmp": "/var/spool/dibs/tmp",
+    "inbox": "/var/spool/dibs/inbox",
+    "inbox_uid": 0,
+    "chat_commands": False,
+    "lead_hint_h": 24,
+    "rollup_min": 5,
+    "loop_s": 30,
+    "push": [],
+    "push_s": 60,
+    "cli_name": "dibs",
+    "request_timeout_s": 15,
+    "max_requests": 64,
+    "max_per_peer": 8,
+}
+
+MIB_PER_GB = 1024
+SUBMIT_TIMEOUT_S = 30
+SBATCH = "/usr/bin/sbatch"
+MESH_NETS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+PARTITION = {"claim": "commons", "booking": "reserved"}
+JOB_NAME = {"claim": "gpu-claim", "booking": "gpu-booking"}
+BOOKED_STATES = {"approved", "running", "active"}
+GPU_COMMENT = re.compile(r"gpu:(?P<gb>[1-9]\d*)(?:@(?P<card>0|[1-9]\d*))?")
+SHARD_TRES = re.compile(r"gres/shard:(?:c(?P<card>0|[1-9]\d*):)?(?P<gb>[1-9]\d*)")
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+PORT = re.compile(r":\d{1,5}")
+TEXT_MAX = 500
+FROM_MAX_S = 90 * 86400
+SINCE_MAX_S = 400 * 86400
+BODY_MAX = 65536
+ANNOUNCE_GAP_S = 300
+ANNOUNCE_MAX = 10
+REGISTER_GRACE_S = 120
+REGISTER_WINDOW_S = 600
+COMMAND_MAX = 8000
+INBOX_MAX = 4096
+PAST = {"approve": "approved", "protect": "approved protected", "deny": "denied"}
+MAINT_ACTIONS = ("maint", "maint_cancel", "maint_end")
+MAINT_MAX_S = 7 * 86400
+MAINT_KEEP_S = 90 * 86400
+CLAIM_MIN_S = 300
+HANDOVER_S = 60
+TRIM_MIN_S = 60
+MAINT_MARGIN_S = 120
+MAINT_EFFECT = (
+    "From the start no new logins are accepted, everyone except admins is logged out and running "
+    "jobs are cancelled, logins stay closed until it ends. Claims and bookings that would run "
+    "across it are refused."
+)
+HISTORY_MAX = 2000
+USAGE_MAX = 50000
+USAGE_SINCE_MAX_S = 31 * 86400
+SUMMED_SAMPLES = (
+    "CAST(SUM(grant_mib) AS SIGNED) AS grant_mib, CAST(SUM(used_avg_mib) AS SIGNED) AS used_avg_mib, "
+    "CAST(SUM(used_max_mib) AS SIGNED) AS used_max_mib, "
+    "CAST(ROUND(AVG(sm_avg_pct)) AS SIGNED) AS sm_avg_pct, MIN(idle_pct) AS idle_pct, "
+    "MIN(sm_idle_pct) AS sm_idle_pct"
+)
+SERVER_SINCE_MAX_S = 90 * 86400
+SERVER_MAX_EPOCH = 4102444800
+SERIES_POINTS = 300
+STALE_S = 180
+SLOW_MS = 3000
+PSI_LIMIT = 10.0
+REBOOT_GRACE_S = 300
+INCIDENTS_MAX = 50
+REASON_SEP = " + "
+EVENTS_MAX = 500
+UPTIME_CACHE_S = 60
+EVENT_MATCH_S = 60
+ROLLUP_BACK_S = 600
+KILL_DETAIL = re.compile(r"^(?P<name>.*) (?P<size>\d+(?:\.\d+)?) (?P<unit>GB|MB)$")
+STATES = ("up", "degraded", "down", "unknown")
+CHECK_LABEL = {"ssh": "ssh", "web": "dashboard"}
+BUCKET_SQL = "FLOOR(TIMESTAMPDIFF(SECOND, %s, ts) / %s)"
+WASTE_HALF_LIFE_S = 7 * 86400
+WASTE_WINDOW_S = 70 * 86400
+WASTE_MIN_GB_HOURS = 50
+CLAIM_CAP_LOW_S = 3600
+CLAIM_CAP_HIGH_S = 6 * 3600
+CLAIM_CAP_STEP_S = 900
+BUSY_TARGET = 0.5
+BUSY_TOP = 0.9
+CLAIM_CAPS_EVERY_S = 300
+DUR_UNITS = re.compile(r"^(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?$")
+DUR_CLOCK = re.compile(r"^(?:(\d+)-)?(\d+):(\d{2}):(\d{2})$")
+WHEN_CLOCK = re.compile(r"^(?:(tomorrow)\s+)?(\d{1,2}):(\d{2})$")
+WHEN_PLUS = re.compile(r"^now\s*\+\s*(.+)$")
+DURATION_FORMS = '"90m", "3h", "1d", "1d12h", "HH:MM:SS" or "D-HH:MM:SS"'
+WHEN_FORMS = (
+    '"now", "now+<duration>", "HH:MM" (next occurrence), "tomorrow HH:MM" or ISO 8601 '
+    'like "2026-10-06T14:00+02:00" (local time without an offset)'
+)
+
+
+class ApiError(Exception):
+    """An error answered as {"error": message} with this HTTP status."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+def parse_duration(text):
+    """Seconds in a duration like 90m, 3h, 1d12h, HH:MM:SS or D-HH:MM:SS."""
+    s = str(text).strip().lower()
+    m = DUR_UNITS.match(s)
+    if s and m:
+        d, h, mi = (int(x or 0) for x in m.groups())
+        return d * 86400 + h * 3600 + mi * 60
+    m = DUR_CLOCK.match(s)
+    if m:
+        d, h, mi, se = (int(x or 0) for x in m.groups())
+        if mi < 60 and se < 60:
+            return d * 86400 + h * 3600 + mi * 60 + se
+    raise ValueError(f"bad duration {text!r}, use {DURATION_FORMS}")
+
+
+def parse_when(text, now):
+    """Unix seconds for a request time, naive times taken as local."""
+    raw = str(text).strip()
+    s = raw.lower()
+    if s == "now":
+        return now
+    m = WHEN_PLUS.match(s)
+    if m:
+        return now + parse_duration(m.group(1))
+    m = WHEN_CLOCK.match(s)
+    if m:
+        h, mi = int(m.group(2)), int(m.group(3))
+        if h < 24 and mi < 60:
+            base = dt.datetime.fromtimestamp(now)
+            day = base.date() + dt.timedelta(days=1 if m.group(1) else 0)
+            t = dt.datetime.combine(day, dt.time(h, mi))
+            if not m.group(1) and t.timestamp() <= now:
+                t = dt.datetime.combine(day + dt.timedelta(days=1), dt.time(h, mi))
+            return t.timestamp()
+    try:
+        return dt.datetime.fromisoformat(raw).timestamp()
+    except (ValueError, OverflowError):
+        pass
+    raise ValueError(f"bad time {text!r}, use {WHEN_FORMS}")
+
+
+def format_duration(seconds):
+    """A duration as 1d12h, 3h or 1h30m."""
+    minutes = int(-(-seconds // 60))
+    d, rest = divmod(minutes, 1440)
+    h, mi = divmod(rest, 60)
+    out = (f"{d}d" if d else "") + (f"{h}h" if h else "") + (f"{mi}m" if mi else "")
+    return out or "0m"
+
+
+def format_time(ts):
+    return time.strftime("%a %Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def slurm_begin(start, now):
+    """The --begin value for start, relative to now so wall-clock ambiguity never matters."""
+    ahead = int(start - now)
+    return f"now+{ahead}" if ahead >= 1 else None
+
+
+def jtime(value):
+    """Unix seconds from a squeue --json time, None when unset, infinite or zero."""
+    if isinstance(value, dict):
+        if not value.get("set") or value.get("infinite"):
+            return None
+        value = value.get("number")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return float(value)
+
+
+def parse_squeue_json(text):
+    """Rows of the running and pending jobs in squeue --json output, ids seen twice dropped."""
+    jobs = json.loads(text).get("jobs") or []
+    rows, seen = [], {}
+    for j in jobs:
+        if not isinstance(j, dict):
+            continue
+        jid = j.get("job_id")
+        if isinstance(jid, bool) or not isinstance(jid, int):
+            continue
+        seen[jid] = seen.get(jid, 0) + 1
+        states = j.get("job_state") or []
+        states = [states] if isinstance(states, str) else states
+        if "RUNNING" in states:
+            pending = False
+        elif "PENDING" in states:
+            pending = True
+        else:
+            continue
+        limit = jtime(j.get("time_limit"))
+        if pending:
+            start = jtime(j.get("eligible_time")) or jtime(j.get("start_time"))
+        else:
+            start = jtime(j.get("start_time"))
+        rows.append(
+            {
+                "id": jid,
+                "user": str(j.get("user_name") or ""),
+                "partition": str(j.get("partition") or ""),
+                "comment": str(j.get("comment") or ""),
+                "tres": str(j.get("tres_per_node") or ""),
+                "start": start,
+                "end": None if pending else jtime(j.get("end_time")),
+                "limit_s": limit * 60 if limit else None,
+                "submit": jtime(j.get("submit_time")),
+                "pending": pending,
+                "hold": j.get("hold") is True,
+                "reason": str(j.get("state_reason") or ""),
+            }
+        )
+    return [r for r in rows if seen[r["id"]] == 1]
+
+
+def slurm_match(row):
+    """(kind, regex match of its comment or tres) of a claim or booking job, None for any other job."""
+    if row["partition"] == PARTITION["claim"]:
+        m = GPU_COMMENT.fullmatch(row["comment"])
+        return ("claim", m) if m else None
+    if row["partition"] == PARTITION["booking"]:
+        m = SHARD_TRES.fullmatch(row["tres"])
+        return ("booking", m) if m else None
+    return None
+
+
+def classify(row):
+    """(kind, gb) of a claim or booking job, None for any other job."""
+    km = slurm_match(row)
+    return (km[0], int(km[1]["gb"])) if km else None
+
+
+def row_card(row):
+    """The card Slurm has a claim or booking job on, None when it is not placed."""
+    km = slurm_match(row)
+    return None if not km or km[1]["card"] is None else int(km[1]["card"])
+
+
+def bind_field(kind, gb, card):
+    """The scontrol update field that puts a claim or booking of gb on card."""
+    return f"Comment=gpu:{gb}@{card}" if kind == "claim" else f"TresPerNode=gres/shard:c{card}:{gb}"
+
+
+def item_card(row, kind, note, ncards):
+    """The card of a job: Slurm's, else a running booking's 0, else the proposed one, else 0 on a one-card box."""
+    card = row_card(row)
+    if card is None and kind == "booking":
+        card = 0 if not row["pending"] else note.get("card")
+    if card is None and ncards == 1:
+        card = 0
+    return card
+
+
+def held(row):
+    return row["pending"] and row["hold"]
+
+
+def overdue(start, now):
+    """True for a pending booking whose begin has passed or that never had one."""
+    return start is None or start <= now
+
+
+def cancelled_state(row):
+    """The bookings table state of a job cancelled from this squeue row."""
+    return "cancelled" if row["pending"] else "done"
+
+
+def build_items(rows, state, notes, me, ncards=1):
+    """API items from squeue rows, the watchdog state and bookings table notes."""
+    claims = {c.get("id"): c for c in state.get("claims") or []}
+    bookings = {b.get("id"): b for b in state.get("bookings") or []}
+    items = []
+    for row in rows:
+        kc = classify(row)
+        if not kc:
+            continue
+        kind, gb = kc
+        grant = None
+        if row["pending"]:
+            st = "pending" if kind == "claim" or held(row) else "approved"
+        elif kind == "booking":
+            b = bookings.get(row["id"])
+            st = "active" if b and b.get("active") else "running"
+            grant = round(b["guarantee_mib"] / MIB_PER_GB, 1) if b and "guarantee_mib" in b else gb
+        else:
+            c = claims.get(row["id"]) or {}
+            st = c.get("state") or "running"
+            if c.get("grant_mib") is not None:
+                grant = round(c["grant_mib"] / MIB_PER_GB, 1)
+        n = notes.get(row["id"]) or {}
+        start = row["start"] if row["start"] is not None else n.get("start")
+        end = row["end"]
+        if end is None and start is not None and row["limit_s"] is not None:
+            end = start + row["limit_s"]
+        items.append(
+            {
+                "id": row["id"],
+                "user": row["user"],
+                "kind": kind,
+                "request_gb": gb,
+                "grant_gb": grant,
+                "state": st,
+                "start": start,
+                "end": end,
+                "note": n.get("note"),
+                "has_command": bool(n.get("has_command")),
+                "protect": n.get("protect_reason"),
+                "protected": bool(n.get("protected")),
+                "card": item_card(row, kind, n, ncards),
+                "mine": row["user"] == me,
+            }
+        )
+    items.sort(key=lambda i: (i["start"] is None, i["start"] or 0, i["id"]))
+    return items
+
+
+def ended_items(rows, live, me):
+    """API items from bookings table rows of jobs that held the card and left the queue."""
+    return [
+        {
+            "id": r["job_id"],
+            "user": r["user"],
+            "kind": r["kind"],
+            "request_gb": r["request_mib"] // MIB_PER_GB,
+            "grant_gb": None if r["grant_avg_mib"] is None else round(r["grant_avg_mib"] / MIB_PER_GB, 1),
+            "state": r["state"],
+            "start": r["start"],
+            "end": r["end"],
+            "note": r["note"],
+            "has_command": bool(r["has_command"]),
+            "protect": r["protect_reason"],
+            "protected": bool(r["protected"]),
+            "card": r["card"],
+            "mine": r["user"] == me,
+        }
+        for r in rows
+        if r["job_id"] not in live
+    ]
+
+
+def registered(recorded, submit):
+    """True when a bookings row submitted at recorded belongs to the queued job submitted at submit."""
+    return recorded is not None and (submit is None or abs(recorded - submit) < 60)
+
+
+def table_state(item):
+    """The bookings table state for a freshly registered item."""
+    return item["state"] if item["state"] in ("pending", "approved") else "running"
+
+
+def window(item, now):
+    start = item["start"] if item["start"] is not None else now
+    end = item["end"] if item["end"] is not None else float("inf")
+    return start, end
+
+
+def handover(start, end):
+    """When a window ending at end may give way to the next one, up to HANDOVER_S early."""
+    return end - min(HANDOVER_S, (end - start) / 2)
+
+
+def peak_gb(start, end, gb, others):
+    """Most GB held at once over [start, end) by others (start, end, gb) plus gb, handovers not counted twice."""
+    end = handover(start, end)
+    others = [(s, handover(s, e), g) for s, e, g in others]
+    inside = [o for o in others if o[0] < end and o[1] > start]
+    points = {start} | {o[0] for o in inside if o[0] > start}
+    return gb + max(sum(o[2] for o in inside if o[0] <= t < o[1]) for t in points)
+
+
+def booked_windows(items, now, skip=None):
+    return [
+        window(i, now) + (i["request_gb"],)
+        for i in items
+        if i["kind"] == "booking" and i["state"] in BOOKED_STATES and i["id"] != skip
+    ]
+
+
+def place(kind, gb, start, end, items, pools, now, skip=None, keep=None):
+    """(card, free GB per card over [start, end)) by worst fit, card None when a booking fits on no card."""
+    free, ranks = [], []
+    for card, pool in enumerate(pools):
+        here = [
+            i
+            for i in items
+            if i["card"] == card and i["id"] != skip and (i["kind"] == "claim" or i["state"] in BOOKED_STATES)
+        ]
+        claims = [window(i, now) + (i["request_gb"],) for i in here if i["kind"] == "claim"]
+        room = pool - peak_gb(start, end, 0, booked_windows(here, now) + (claims if kind == "claim" else []))
+        users = {i["user"] for i in here if window(i, now)[0] < end and window(i, now)[1] > start}
+        free.append(room)
+        if (kind == "claim" and gb <= pool) or gb <= room:
+            ranks.append((-room, len(users), card))
+    if keep is not None and any(r[2] == keep for r in ranks):
+        return keep, free
+    return (min(ranks)[2] if ranks else None), free
+
+
+def free_text(free, pools):
+    """Each card's free GB of its pool, the card unnamed on a one-card box."""
+    if len(pools) == 1:
+        return f"{max(free[0], 0)} of the {pools[0]} GB pool free"
+    return ", ".join(f"GPU {c} has {max(f, 0)} of {p} GB free" for c, (f, p) in enumerate(zip(free, pools)))
+
+
+def no_fit(gb, start, end, free, pools, cli="dibs"):
+    """Why a booking of gb over [start, end) fits on no card, and what to do instead."""
+    most = max(0, *free)
+    instead = f"Book at most {most} GB then, or pick another time" if most else "Pick another time"
+    return (
+        f"{gb} GB fits on no card beside the approved bookings from {format_time(start)} for "
+        f"{format_duration(end - start)}: {free_text(free, pools)}. {instead}, "
+        f"{cli} bookings shows what is booked"
+    )
+
+
+def check_size(gb, pools):
+    """Refuse a claim or booking larger than the largest card's pool."""
+    most = max(pools)
+    if gb <= most:
+        return
+    if len(pools) == 1:
+        raise ApiError(409, f"{gb} GB is more than the {most} GB pool for claims and bookings")
+    raise ApiError(
+        409,
+        f"{gb} GB is more than any card holds, claims and bookings get at most {most} GB per card, "
+        f"ask for {most} GB or less",
+    )
+
+
+def device_of(state, card):
+    """The uuid of card in the watchdog state, None when unknown."""
+    if card is None:
+        return None
+    return next((c.get("uuid") for c in state.get("cards") or [] if c.get("index") == card), None)
+
+
+def sbatch_argv(home, kind, gb, minutes, begin=None, command=None, cwd=None, cpus=None, mem_gb=None, cli="dibs"):
+    """The sbatch command line that submits a claim or booking for the user living in home."""
+    argv = [
+        SBATCH,
+        "--parsable",
+        "-p",
+        PARTITION[kind],
+        "-J",
+        JOB_NAME[kind],
+        f"--comment=gpu:{gb}" if kind == "claim" else f"--gres=shard:{gb}",
+        f"--time={minutes}",
+    ]
+    if begin:
+        argv.append(f"--begin={begin}")
+    if not command:
+        return argv + [
+            "--cpus-per-task=1",
+            "--mem=100M",
+            "--output=/dev/null",
+            "--export=NONE",
+            "--wrap=exec sleep infinity",
+        ]
+    argv.append(f"--cpus-per-task={cpus or 4}")
+    if mem_gb:
+        argv.append(f"--mem={mem_gb}G")
+    inner = f"exec {cli} wait --exec $SLURM_JOB_ID -- " + shlex.join(command)
+    return argv + [
+        f"--chdir={cwd or home}",
+        f"--output={home}/{cli}-%j.log",
+        "--export=NONE",
+        "--wrap=exec bash -lc " + shlex.quote(inner),
+    ]
+
+
+def whois_identity(data, logins):
+    """{"user", "tags"} for a tailscale whois answer, None when it names nobody here."""
+    login = (data.get("UserProfile") or {}).get("LoginName") or ""
+    tags = sorted((data.get("Node") or {}).get("Tags") or [])
+    if login == "tagged-devices" or (tags and not login):
+        return {"user": ",".join(tags), "tags": tags} if tags else None
+    user = logins.get(login.lower())
+    return {"user": user, "tags": []} if user else None
+
+
+def check_mesh_peer(ip, own_ips):
+    """Refuse a mesh peer that is this box itself, whose whois names the box, not a person."""
+    if own_ips is None:
+        raise ApiError(
+            403,
+            "this box's mesh addresses are unknown (tailscale ip failed), connect through the unix socket or localhost",
+        )
+    if ip in own_ips:
+        raise ApiError(403, "connect through the unix socket or localhost")
+
+
+def split_host(value):
+    """The lowercased host of a Host header or URL authority, None when malformed."""
+    v = (value or "").strip().lower()
+    if v.startswith("["):
+        end = v.find("]")
+        if end < 0:
+            return None
+        host, rest = v[: end + 1], v[end + 1 :]
+    else:
+        host, colon, port = v.partition(":")
+        rest = colon + port
+    if rest and not PORT.fullmatch(rest):
+        return None
+    return host or None
+
+
+def host_allowed(value, allowed):
+    host = split_host(value)
+    return host is not None and host in allowed
+
+
+def origin_allowed(value, allowed):
+    url = urlsplit(value.strip())
+    if url.scheme not in ("http", "https") or "@" in url.netloc or url.path or url.query:
+        return False
+    return host_allowed(url.netloc, allowed)
+
+
+def forwarded_ip(value):
+    """The address the nearest proxy saw, the last entry of X-Forwarded-For, None when unusable."""
+    last = (value or "").rsplit(",", 1)[-1].strip()
+    try:
+        return plain_ip(ipaddress.ip_address(last))
+    except ValueError:
+        return None
+
+
+def host_names(ips):
+    return {str(ip) if ip.version == 4 else f"[{ip}]" for ip in ips}
+
+
+def proc_addr(text):
+    host, _, port = text.partition(":")
+    raw = bytes.fromhex(host)
+    raw = b"".join(raw[i : i + 4][::-1] for i in range(0, len(raw), 4))
+    return plain_ip(ipaddress.ip_address(raw)), int(port, 16)
+
+
+def plain_ip(ip):
+    return ip.ipv4_mapped if ip.version == 6 and ip.ipv4_mapped is not None else ip
+
+
+def is_loopback(ip):
+    return plain_ip(ip).is_loopback
+
+
+def loopback_peer_uid(tables, client, server):
+    """Uid of the established socket from client (ip, port) to server (ip, port) in /proc/net/tcp."""
+    want = (
+        (plain_ip(ipaddress.ip_address(client[0])), client[1]),
+        (plain_ip(ipaddress.ip_address(server[0])), server[1]),
+    )
+    for text in tables:
+        for line in text.splitlines()[1:]:
+            f = line.split()
+            if len(f) < 10 or f[3] != "01" or f[9] == "0":
+                continue
+            try:
+                ends = (proc_addr(f[1]), proc_addr(f[2]))
+            except ValueError:
+                continue
+            if ends == want:
+                return int(f[7])
+    return None
+
+
+def read_tcp_tables():
+    out = []
+    for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(path) as f:
+                out.append(f.read())
+        except OSError:
+            pass
+    return out
+
+
+def member(user, groups):
+    """True when user is in any of groups, as a listed member or by primary gid."""
+    try:
+        gid = pwd.getpwnam(user).pw_gid
+    except KeyError:
+        return False
+    for name in groups:
+        try:
+            g = grp.getgrnam(name)
+        except KeyError:
+            continue
+        if user in g.gr_mem or g.gr_gid == gid:
+            return True
+    return False
+
+
+def make_identity(cfg, user, tags, mesh=False):
+    if tags:
+        admin = bool(set(tags) & set(cfg["admin_tags"]))
+        return {"user": user, "tags": tags, "known": admin, "admin": admin}
+    admin = user in cfg["admin_users"] or member(user, cfg["groups"]["admins"])
+    known = admin or member(user, cfg["groups"]["mesh" if mesh else "users"])
+    return {"user": user, "tags": [], "known": known, "admin": admin}
+
+
+def gb_hours(row, now):
+    """GB hours a bookings table row held, counted once the watchdog polled it."""
+    if row.get("start") is None or not row.get("polls"):
+        return 0.0
+    end = min(row.get("end") or now, now)
+    mib = row.get("grant_avg_mib") or row.get("request_mib") or 0
+    return max(0.0, end - row["start"]) / 3600 * mib / MIB_PER_GB
+
+
+def claim_waste(samples, now, rollup_min):
+    """Per user claim waste from -1 (always busy) over 0 (half idle) to +1 (always idle), None below WASTE_MIN_GB_HOURS."""
+    sums = {}
+    for s in samples:
+        w = 0.5 ** ((now - s["ts"]) / WASTE_HALF_LIFE_S) * float(s["grant_mib"]) / MIB_PER_GB * rollup_min / 60
+        e = sums.setdefault(s["user"], [0.0, 0.0])
+        e[0] += w
+        e[1] += w * float(s["sm_idle_pct"]) / 100
+    return {u: round(2 * idle / claimed - 1, 2) for u, (claimed, idle) in sums.items() if claimed >= WASTE_MIN_GB_HOURS}
+
+
+def claim_cap_s(waste, base_s):
+    """Longest claim for a claim waste: base_s at 50 % busy, 1 h at 0 %, 6 h from 90 %, in 15 min steps."""
+    if waste is None:
+        return base_s
+    busy = (1 - waste) / 2
+    if busy <= BUSY_TARGET:
+        s = CLAIM_CAP_LOW_S + (base_s - CLAIM_CAP_LOW_S) * max(0.0, busy) / BUSY_TARGET
+    else:
+        s = base_s + (CLAIM_CAP_HIGH_S - base_s) * min(1.0, (busy - BUSY_TARGET) / (BUSY_TOP - BUSY_TARGET))
+    return int(s + 1e-6) // CLAIM_CAP_STEP_S * CLAIM_CAP_STEP_S
+
+
+def claim_caps_text(caps, uid_of):
+    """The claim caps file for job_submit.lua, one "uid minutes" line per user uid_of knows."""
+    lines = []
+    for user, s in sorted(caps.items()):
+        uid = uid_of(user)
+        if uid is not None:
+            lines.append(f"{uid} {s // 60}\n")
+    return "".join(lines)
+
+
+def history_totals(rows, unreserved, now, rollup_min, waste):
+    """Per user claim count, booked, idle and unreserved GB hours, idle percent and claim waste."""
+    totals = {}
+
+    def entry(user):
+        return totals.setdefault(
+            user, {"user": user, "claims": 0, "booked_gb_hours": 0.0, "idle_gb_hours": 0.0, "unreserved_gb_hours": 0.0}
+        )
+
+    for row in rows:
+        gbh = gb_hours(row, now)
+        e = entry(row["user"])
+        e["claims"] += row["kind"] == "claim"
+        e["booked_gb_hours"] += gbh
+        e["idle_gb_hours"] += gbh * (row.get("idle_pct") or 0) / 100
+    for s in unreserved:
+        entry(s["user"])["unreserved_gb_hours"] += float(s["mib"] or 0) / MIB_PER_GB * rollup_min / 60
+    out = []
+    for e in sorted(totals.values(), key=lambda x: x["user"]):
+        booked = e["booked_gb_hours"]
+        out.append(
+            {k: round(v, 1) if isinstance(v, float) else v for k, v in e.items()}
+            | {"idle_pct": round(e["idle_gb_hours"] / booked * 100) if booked else None, "waste": waste.get(e["user"])}
+        )
+    return out
+
+
+def protection(row):
+    """A bookings table row with protect_reason and protected renamed to the API's protect and protected."""
+    out = {k: v for k, v in row.items() if k not in ("protect_reason", "protected")}
+    return dict(out, protect=row["protect_reason"], protected=bool(row["protected"]))
+
+
+def guarantees_query(live):
+    """SQL and args selecting protected or user-shrunk bookings that are approved, running or live."""
+    where, args = "state IN ('approved', 'running')", sorted(live)
+    if args:
+        where += f" OR job_id IN ({','.join(['%s'] * len(args))})"
+    return (
+        "SELECT job_id, protected, limit_mib FROM bookings "
+        f"WHERE (protected = 1 OR limit_mib IS NOT NULL) AND ({where})"
+    ), args
+
+
+def guarantees_doc(rows):
+    """The guarantees file for the watchdog: protected booking ids and user-chosen MiB limits."""
+    return {
+        "protected": sorted({r["job_id"] for r in rows if r["protected"]}),
+        "limits": {
+            str(r["job_id"]): r["limit_mib"]
+            for r in sorted(rows, key=lambda r: r["job_id"])
+            if r["limit_mib"] is not None
+        },
+    }
+
+
+def visible_rows(rows, ident):
+    """Bookings rows with the command blanked unless the caller owns the row or is an admin."""
+    return [r if ident["admin"] or r.get("user") == ident["user"] else dict(r, command=None) for r in rows]
+
+
+def plain(value):
+    if isinstance(value, dt.datetime):
+        return value.replace(tzinfo=dt.timezone.utc).timestamp()
+    if isinstance(value, decimal.Decimal):
+        return float(value)
+    return value
+
+
+def utc(ts):
+    return None if ts is None else dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None)
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def publish_text(path, text):
+    """Replace path atomically with text, mode 0644."""
+    tmp = f"{path}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as f:
+        os.fchmod(f.fileno(), 0o644)
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def publish_json(path, data):
+    """Replace path atomically with data as JSON, mode 0644."""
+    publish_text(path, json.dumps(data))
+
+
+def user_uid(name):
+    try:
+        return pwd.getpwnam(name).pw_uid
+    except KeyError:
+        return None
+
+
+def load_config(path):
+    cfg = dict(DEFAULTS)
+    cfg.update(load_json(path, {}) if path else {})
+    return cfg
+
+
+def disk_usage(paths):
+    """Used and usable GB summed over the distinct readable filesystems, as df counts them, None if none."""
+    seen, used, total = set(), 0, 0
+    for path in paths:
+        try:
+            dev = os.stat(path).st_dev
+            du = shutil.disk_usage(path)
+        except OSError as e:
+            log.warning("disk usage of %s: %s", path, e)
+            continue
+        if dev in seen:
+            continue
+        seen.add(dev)
+        used += du.used
+        total += du.used + du.free
+    return {"used_gb": round(used / 2**30, 1), "total_gb": round(total / 2**30, 1)} if seen else None
+
+
+def run(cmd, timeout=30, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False, **kw)
+
+
+def new_store():
+    return {"next_id": 1, "windows": []}
+
+
+def clean_store(data):
+    """A maintenance store from parsed JSON, the empty store when it is malformed."""
+    if not isinstance(data, dict) or not isinstance(data.get("windows"), list):
+        return new_store()
+    windows = [
+        {
+            "id": w["id"],
+            "start": w["start"],
+            "end": w["end"],
+            "reason": w["reason"],
+            "actor": w["actor"],
+            "created": w["created"],
+            "cancelled": w.get("cancelled") is True,
+            "ended_by": w["ended_by"] if isinstance(w.get("ended_by"), str) else None,
+        }
+        for w in data["windows"]
+        if isinstance(w, dict)
+        and all(type(w.get(k)) is int for k in ("id", "start", "end", "created"))
+        and isinstance(w.get("reason"), str)
+        and isinstance(w.get("actor"), str)
+    ]
+    floor = max((w["id"] for w in windows), default=0) + 1
+    next_id = data.get("next_id")
+    return {"next_id": max(next_id, floor) if type(next_id) is int else floor, "windows": windows}
+
+
+def window_state(w, now):
+    """scheduled, active, done or cancelled."""
+    if w["cancelled"]:
+        return "cancelled"
+    if now < w["start"]:
+        return "scheduled"
+    return "active" if now < w["end"] else "done"
+
+
+def window_doc(w, now):
+    return {
+        "id": w["id"],
+        "start": w["start"],
+        "end": w["end"],
+        "reason": w["reason"],
+        "actor": w["actor"],
+        "created": w["created"],
+        "state": window_state(w, now),
+        "ended_by": w["ended_by"],
+    }
+
+
+def prune_store(store, now):
+    """The store without done or cancelled windows that ended more than MAINT_KEEP_S ago."""
+    store["windows"] = [
+        w for w in store["windows"] if window_state(w, now) in ("scheduled", "active") or w["end"] >= now - MAINT_KEEP_S
+    ]
+    return store
+
+
+def live_windows(windows, now):
+    """The scheduled and active windows, by start."""
+    return sorted(
+        (w for w in windows if window_state(w, now) in ("scheduled", "active")), key=lambda w: (w["start"], w["id"])
+    )
+
+
+def windows_text(windows, now):
+    """The published windows file, one "id start end reason" line per scheduled or active window."""
+    return "".join(
+        f"{w['id']} {w['start']} {w['end']} {CONTROL.sub(' ', w['reason'])[:TEXT_MAX]}\n"
+        for w in live_windows(windows, now)
+    )
+
+
+def window_span(w):
+    return f"from {format_time(w['start'])} to {format_time(w['end'])}"
+
+
+def window_label(w):
+    return f"maintenance {w['id']} {window_span(w)}: {w['reason']}"
+
+
+def overlapping_window(windows, start, end, now, skip=None):
+    """The first scheduled or active window other than skip that overlaps [start, end)."""
+    return next(
+        (w for w in live_windows(windows, now) if w["id"] != skip and w["start"] < end and w["end"] > start), None
+    )
+
+
+def classify_conflicts(items, start, end, now):
+    """The claims and bookings overlapping [start, end) with what resolving each takes: deny, cancel or trim."""
+    out = []
+    last = start - MAINT_MARGIN_S
+    for i in items:
+        s, e = window(i, now)
+        if s >= end or e <= last:
+            continue
+        if i["kind"] == "booking" and i["state"] == "pending":
+            action = "deny"
+        elif s < start and start > now and last - s >= TRIM_MIN_S:
+            action = "trim"
+        else:
+            action = "cancel"
+        out.append(
+            {
+                "id": i["id"],
+                "user": i["user"],
+                "kind": i["kind"],
+                "state": i["state"],
+                "start": i["start"],
+                "end": i["end"],
+                "request_gb": i["request_gb"],
+                "action": action,
+            }
+        )
+    return sorted(out, key=lambda c: c["id"])
+
+
+def trim_minutes(window_start, start):
+    """Whole minutes a job started at start may run and still end MAINT_MARGIN_S before the window."""
+    return int((window_start - MAINT_MARGIN_S - start) // 60)
+
+
+def conflict_line(c, start, done=False):
+    """One conflict as a line, in the past tense once resolved."""
+    first = format_time(c["start"]) if c["start"] is not None else "now"
+    last = format_time(c["end"]) if c["end"] is not None else "an unknown end"
+    verb = {
+        "trim": f"cut to end by {format_time(start - MAINT_MARGIN_S)}",
+        "cancel": "cancelled" if done else "cancel",
+        "deny": "denied" if done else "deny",
+    }[c["action"]]
+    return f"{c['kind']} {c['id']} of {c['user']} ({c['request_gb']} GB, {c['state']}, {first} to {last}): {verb}"
+
+
+def conflict_refusal(w, conflicts, cli="dibs"):
+    """The 409 text listing every conflict of w and how to confirm resolving them."""
+    lines = "\n".join(f"- {conflict_line(c, w['start'])}" for c in conflicts)
+    return (
+        f"maintenance {window_span(w)} overlaps {len(conflicts)} claims and bookings:\n{lines}\n"
+        f'send "cancel_overlapping": true to resolve them ({cli} maint: --cancel-overlapping, '
+        'inbox command: end it with "cancel overlapping")'
+    )
+
+
+def claim_clamp(windows, start, dur, now, host):
+    """Seconds a claim of dur from start may run before the next window, refused inside one or when too little is left."""
+    live = live_windows(windows, now)
+    for w in live:
+        if w["start"] <= start < w["end"]:
+            if w["start"] <= now:
+                raise ApiError(409, f"{host} is down for maintenance until {format_time(w['end'])}: {w['reason']}")
+            raise ApiError(
+                409,
+                f"a claim from {format_time(start)} would start inside {window_label(w)}, "
+                f"claim again after {format_time(w['end'])}",
+            )
+    nxt = next((w for w in live if w["start"] > start), None)
+    if nxt is None or start + dur <= nxt["start"] - MAINT_MARGIN_S:
+        return dur
+    left = int(nxt["start"] - MAINT_MARGIN_S - start) // 60 * 60
+    if left < CLAIM_MIN_S:
+        raise ApiError(
+            409,
+            f"a claim from {format_time(start)} would run into {window_label(nxt)} and leave under "
+            f"{format_duration(CLAIM_MIN_S)}, claim again after {format_time(nxt['end'])}",
+        )
+    return left
+
+
+def booking_clash(windows, start, end, now, what):
+    """Refuse a booking, or an extension of one, from start to end that runs into a window."""
+    w = overlapping_window(windows, start, end + MAINT_MARGIN_S, now)
+    if w:
+        raise ApiError(
+            409,
+            f"{what} would run into {window_label(w)}, it has to end by "
+            f"{format_time(w['start'] - MAINT_MARGIN_S)} or start after {format_time(w['end'])}",
+        )
+
+
+def window_mail(host, w, verb, actor, url, before=None):
+    """(first line, body) of the mail telling every user a window was scheduled, changed or cancelled."""
+    if verb == "cancelled":
+        first = f"{host} maintenance {window_span(w)} cancelled"
+        body = [
+            f"The maintenance {window_span(w)} was cancelled by {actor}, nothing changes: logins, jobs, "
+            f"claims and bookings stay as they are.",
+            f"It was for: {w['reason']}",
+        ]
+    else:
+        first = f"{host} maintenance {verb}: {window_span(w)}"
+        body = [
+            f"When: {window_span(w)} ({format_duration(w['end'] - w['start'])})",
+            f"Why: {w['reason']}",
+            MAINT_EFFECT,
+            f"{verb.capitalize()} by: {actor}",
+        ]
+        if before:
+            body.append(f"It was {window_span(before)}: {before['reason']}")
+    if url and verb != "cancelled":
+        body.append(f"Dashboard: {url}")
+    return first, "\n".join(body)
+
+
+def window_notice(w, verb, actor, resolved, failed):
+    """The admin notice text for a window change with the conflicts it resolved and could not resolve."""
+    lines = [
+        f"maintenance {w['id']} {verb} by {actor}: {window_span(w)} ({format_duration(w['end'] - w['start'])}), "
+        f"{w['reason']}"
+    ]
+    lines += [f"- {conflict_line(c, w['start'], True)}" for c in resolved]
+    lines += [f"- {f['kind']} {f['id']} of {f['user']} NOT resolved: {f['error']}" for f in failed]
+    return "\n".join(lines)
+
+
+UPSERT = (
+    "INSERT INTO bookings (job_id, `user`, kind, request_mib, note, protect_reason, command, submitted, "
+    "`start`, `end`, state, card) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON DUPLICATE KEY UPDATE "
+    "state = IF(`user` <> VALUES(`user`), VALUES(state), state), "
+    "`start` = IF(`user` <> VALUES(`user`), VALUES(`start`), `start`), "
+    "`end` = IF(`user` <> VALUES(`user`), VALUES(`end`), `end`), "
+    "kind = VALUES(kind), request_mib = VALUES(request_mib), note = VALUES(note), "
+    "protect_reason = VALUES(protect_reason), protected = 0, "
+    "command = VALUES(command), submitted = VALUES(submitted), card = VALUES(card), `user` = VALUES(`user`)"
+)
+
+
+class App:
+    """Config, caches and the Slurm, database and notification calls behind the API."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.lock = threading.Lock()
+        self.slots_lock = threading.Lock()
+        self.guarantees_lock = threading.Lock()
+        self.in_flight = {}
+        self.submitting = {}
+        self.uptime_cache = None
+        self.whois_cache = {}
+        self.logins_cache = (0, {})
+        self.own_cache = (0.0, set())
+        self.host = socket.gethostname().split(".")[0]
+        self.pushed = 0.0
+        self.waste = {}
+        self.claim_caps = {}
+        self.caps_at = 0.0
+        self.proxy_uids = set()
+        for name in cfg["proxy_users"]:
+            try:
+                self.proxy_uids.add(pwd.getpwnam(name).pw_uid)
+            except KeyError:
+                log.warning("proxy user %s has no account here, its X-Forwarded-For is not trusted", name)
+
+    @property
+    def pools(self):
+        """Each card's pool in GB, in card order."""
+        return [c["pool_mib"] // MIB_PER_GB for c in self.cfg["cards"]]
+
+    def own_ips(self):
+        """This box's mesh addresses from tailscale ip, cached a minute, None when unknown."""
+        if not self.cfg["tailscale"]:
+            return set()
+        now = time.time()
+        if self.own_cache[0] > now:
+            return self.own_cache[1]
+        try:
+            r = run(["tailscale", "ip"], timeout=5)
+            ips = {plain_ip(ipaddress.ip_address(x)) for x in r.stdout.split()} if r.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+            log.warning("tailscale ip failed: %s", e)
+            ips = None
+        if ips:
+            self.own_cache = (now + 60, ips)
+        return ips or None
+
+    def allowed_hosts(self):
+        return {h.lower() for h in self.cfg["allowed_hosts"]} | host_names(self.own_ips() or ())
+
+    def take_slot(self, key):
+        with self.slots_lock:
+            proxy = key[0] == "uid" and key[1] in self.proxy_uids
+            cap = self.cfg["max_requests"] // 2 if proxy else self.cfg["max_per_peer"]
+            if sum(self.in_flight.values()) >= self.cfg["max_requests"] or self.in_flight.get(key, 0) >= cap:
+                return False
+            self.in_flight[key] = self.in_flight.get(key, 0) + 1
+            return True
+
+    def give_slot(self, key):
+        with self.slots_lock:
+            self.in_flight[key] -= 1
+            if not self.in_flight[key]:
+                del self.in_flight[key]
+
+    def db_query(self, sql, args=()):
+        if not self.cfg["db"]:
+            return []
+        import pymysql
+        import pymysql.cursors
+
+        conn = pymysql.connect(
+            unix_socket=self.cfg["db_socket"],
+            user=pwd.getpwuid(os.getuid()).pw_name,
+            database=self.cfg["db"],
+            autocommit=True,
+            connect_timeout=5,
+            read_timeout=10,
+            write_timeout=10,
+            cursorclass=pymysql.cursors.DictCursor,
+        )
+        try:
+            with conn.cursor() as cur:
+                cur.execute(sql, args)
+                return [{k: plain(v) for k, v in r.items()} for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+    def db_write(self, sql, args=()):
+        try:
+            self.db_query(sql, args)
+        except Exception as e:
+            log.warning("database write failed: %s", e)
+
+    def db_notes(self, ids):
+        if not ids or not self.cfg["db"]:
+            return {}
+        marks = ",".join(["%s"] * len(ids))
+        try:
+            rows = self.db_query(
+                "SELECT job_id, note, command IS NOT NULL AS has_command, protect_reason, "
+                f"protected, `start`, submitted, card FROM bookings WHERE job_id IN ({marks})",
+                list(ids),
+            )
+        except Exception as e:
+            log.warning("reading notes failed: %s", e)
+            return {}
+        return {r["job_id"]: r for r in rows}
+
+    def db_ended(self, low, high):
+        """bookings table rows of jobs that held the card in [low, high]."""
+        where, args = "polls > 0 AND `start` IS NOT NULL AND `end` >= %s", [utc(low)]
+        if high is not None:
+            where += " AND `start` <= %s"
+            args.append(utc(high))
+        try:
+            return self.db_query(
+                "SELECT job_id, `user`, kind, request_mib, grant_avg_mib, note, "
+                "command IS NOT NULL AS has_command, protect_reason, protected, `start`, "
+                "`end`, state, card "
+                f"FROM bookings WHERE {where} ORDER BY `start` LIMIT {HISTORY_MAX}",
+                args,
+            )
+        except Exception as e:
+            log.warning("reading ended jobs failed: %s", e)
+            return []
+
+    def record_submission(self, job_id, user, kind, gb, note, protect, command, start, end, submitted, state, card):
+        self.db_write(
+            UPSERT,
+            (
+                job_id,
+                user,
+                kind,
+                gb * MIB_PER_GB,
+                note,
+                protect,
+                shlex.join(command) if command else None,
+                utc(submitted),
+                utc(start),
+                utc(end),
+                state,
+                card,
+            ),
+        )
+
+    def record_card(self, job_id, card):
+        self.db_write("UPDATE bookings SET card = %s WHERE job_id = %s", (card, job_id))
+
+    def record_state(self, job_id, state):
+        self.db_write("UPDATE bookings SET state = %s WHERE job_id = %s", (state, job_id))
+
+    def record_protected(self, job_id):
+        self.db_write("UPDATE bookings SET protected = 1 WHERE job_id = %s", (job_id,))
+
+    def record_limit(self, job_id, mib):
+        self.db_write(
+            "UPDATE bookings SET limit_mib = LEAST(COALESCE(limit_mib, %s), %s) WHERE job_id = %s", (mib, mib, job_id)
+        )
+
+    def record_change(self, job_id, cols):
+        sets = ", ".join(f"`{k}` = %s" for k in cols)
+        vals = [utc(v) if k == "end" else v for k, v in cols.items()]
+        self.db_write(f"UPDATE bookings SET {sets} WHERE job_id = %s", (*vals, job_id))
+
+    def refresh_guarantees(self, live=()):
+        """Write the guarantees file for the watchdog, leaving it as it is when the database fails."""
+        if not self.cfg["db"] or not self.cfg["guarantees"]:
+            return
+        with self.guarantees_lock:
+            try:
+                rows = self.db_query(*guarantees_query(live))
+            except Exception as e:
+                log.warning("reading booking guarantees failed, %s left as it was: %s", self.cfg["guarantees"], e)
+                return
+            publish_json(self.cfg["guarantees"], guarantees_doc(rows))
+
+    def claim_cap(self, user):
+        """Longest claim user may make or extend to right now, in seconds."""
+        return self.claim_caps.get(user, self.cfg["claim_max_s"])
+
+    def refresh_claim_caps(self, now):
+        """Recompute claim waste and caps every CLAIM_CAPS_EVERY_S and publish the caps for job_submit.lua."""
+        if not self.cfg["db"] or now - self.caps_at < CLAIM_CAPS_EVERY_S:
+            return
+        self.caps_at = now
+        try:
+            claimed = self.db_query(
+                "SELECT `user`, ts, grant_mib, sm_idle_pct FROM samples WHERE kind = 'claim' AND ts >= %s",
+                [utc(now - WASTE_WINDOW_S)],
+            )
+        except Exception as e:
+            log.warning("reading claim samples failed, claim caps kept as they were: %s", e)
+            return
+        self.waste = claim_waste(claimed, now, self.cfg["rollup_min"])
+        self.claim_caps = {u: claim_cap_s(w, self.cfg["claim_max_s"]) for u, w in self.waste.items()}
+        if self.cfg["claim_caps"]:
+            publish_text(self.cfg["claim_caps"], claim_caps_text(self.claim_caps, user_uid))
+
+    def maintenance_store(self):
+        path = self.cfg["maintenance_store"]
+        return clean_store(load_json(path, {})) if path else new_store()
+
+    def save_maintenance(self, store, now):
+        """Write the store without its old windows and publish the windows file."""
+        publish_json(self.cfg["maintenance_store"], prune_store(store, now))
+        self.publish_maintenance(store, now)
+
+    def publish_maintenance(self, store, now):
+        path = self.cfg["maintenance"]
+        if not path:
+            return
+        text = windows_text(store["windows"], now)
+        try:
+            with open(path) as f:
+                if f.read() == text:
+                    return
+        except OSError:
+            pass
+        try:
+            publish_text(path, text)
+        except OSError as e:
+            log.warning("writing %s failed: %s", path, e)
+
+    def live_windows(self, now):
+        return live_windows(self.maintenance_store()["windows"], now)
+
+    def maintenance_docs(self, now):
+        return [window_doc(w, now) for w in self.live_windows(now)]
+
+    def box_users(self):
+        """The members of the user groups, as listed members or by primary gid, once each."""
+        gids, names = set(), set()
+        for name in self.cfg["groups"]["users"]:
+            try:
+                g = grp.getgrnam(name)
+            except KeyError:
+                continue
+            gids.add(g.gr_gid)
+            names.update(g.gr_mem)
+        names.update(p.pw_name for p in pwd.getpwall() if p.pw_gid in gids)
+        return sorted(names)
+
+    def mail_users(self, first_line, body):
+        for user in self.box_users():
+            self.mail(user, first_line, body)
+
+    def record_decision(self, job_id, decision, actor, reason):
+        self.db_write(
+            "INSERT INTO decisions (job_id, decision, actor, reason, ts) VALUES (%s, %s, %s, %s, %s)",
+            (job_id, decision, actor, reason, utc(time.time())),
+        )
+
+    def squeue_json(self, *extra):
+        r = run(["squeue", "--json", "-a", *extra])
+        if r.returncode:
+            if extra and "Invalid job id" in r.stderr:
+                return []
+            raise ApiError(500, f"squeue failed: {r.stderr.strip()}")
+        try:
+            return parse_squeue_json(r.stdout)
+        except (ValueError, AttributeError) as e:
+            raise ApiError(500, f"squeue --json gave unreadable output: {e}") from None
+
+    def squeue(self):
+        return self.squeue_json() if self.cfg["slurm"] else []
+
+    def job(self, job_id):
+        """The fresh squeue row of one job, None when it is not in the queue."""
+        if not self.cfg["slurm"]:
+            return None
+        return next((r for r in self.squeue_json("-j", str(job_id)) if r["id"] == job_id), None)
+
+    def slurm(self, cmd, **kw):
+        if not self.cfg["slurm"]:
+            raise ApiError(
+                409,
+                'this server runs with Slurm off ("slurm": false in its config), '
+                "it cannot submit, release or cancel jobs",
+            )
+        r = run(cmd, **kw)
+        if r.returncode:
+            raise ApiError(
+                409,
+                f"{os.path.basename(cmd[0])} refused: {(r.stderr or r.stdout).strip()}",
+            )
+        return r.stdout
+
+    def submit_as(self, user, argv):
+        """The job id sbatch prints when run as user, who can stop that process, so a slow one is left behind."""
+        if not self.cfg["slurm"]:
+            return self.slurm(argv)
+        with self.slots_lock:
+            running = self.submitting.get(user)
+            if running is not None and running.poll() is None:
+                raise ApiError(
+                    409, f"your previous sbatch (pid {running.pid}) has not ended, a new one waits until it does"
+                )
+            p = subprocess.Popen(
+                ["sudo", "-n", "-u", user, *argv],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd="/",
+            )
+            self.submitting[user] = p
+        try:
+            out, err = p.communicate(timeout=SUBMIT_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            raise ApiError(
+                504, f"sbatch did not finish within {SUBMIT_TIMEOUT_S} s, see whether the job exists"
+            ) from None
+        if p.returncode:
+            raise ApiError(409, f"sbatch refused: {(err or out).strip()}")
+        return int(out.strip().split(";")[0])
+
+    def bind_new_claim(self, job_id, gb, start, end, now):
+        """The card of a just submitted claim, None when the next tick has to place it."""
+        with self.lock:
+            fresh = self.job(job_id)
+            if fresh is None or row_card(fresh) is not None:
+                return row_card(fresh) if fresh else None
+            card, _ = place("claim", gb, start, end, self.items(), self.pools, now, skip=job_id)
+            return card if self.bind_claim(job_id, gb, card) else None
+
+    def state(self):
+        return load_json(self.cfg["state"], {})
+
+    def items(self, me=None, rows=None):
+        rows = self.squeue() if rows is None else rows
+        notes = self.db_notes([r["id"] for r in rows if classify(r)])
+        return build_items(rows, self.state(), notes, me, len(self.cfg["cards"]))
+
+    def bind_claim(self, job_id, gb, card):
+        """Put claim job_id on card through its comment, False when scontrol refused and the next tick retries."""
+        try:
+            self.slurm(["scontrol", "update", f"JobId={job_id}", bind_field("claim", gb, card)])
+        except ApiError as e:
+            log.warning("placing claim %s on GPU %s failed, the next tick retries: %s", job_id, card, e)
+            return False
+        self.record_card(job_id, card)
+        return True
+
+    def place_claims(self, rows, items, now):
+        """Bind the claims that arrived without a card, through raw sbatch or a failed bind, by worst fit."""
+        by_id = {i["id"]: i for i in items}
+        for row in rows:
+            kc = classify(row)
+            if not kc or kc[0] != "claim" or row_card(row) is not None or row["id"] not in by_id:
+                continue
+            item = by_id[row["id"]]
+            start, end = window(item, now)
+            with self.lock:
+                fresh = self.job(row["id"])
+                if (
+                    fresh is None
+                    or fresh["user"] != row["user"]
+                    or classify(fresh) != kc
+                    or row_card(fresh) is not None
+                ):
+                    continue
+                card, _ = place("claim", kc[1], start, end, items, self.pools, now, skip=row["id"])
+                if self.bind_claim(row["id"], kc[1], card):
+                    item["card"] = card
+                    log.info("claim %s of %s placed on GPU %s", row["id"], row["user"], card)
+
+    def post(self, message):
+        name = f"{time.time_ns()}-{os.getpid()}-{threading.get_ident()}.json"
+        tmp = os.path.join(self.cfg["outbox_tmp"], name)
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(message, f)
+            os.rename(tmp, os.path.join(self.cfg["outbox"], name))
+        except OSError as e:
+            log.warning("outbox write failed: %s", e)
+
+    def notify(self, text):
+        self.post({"to": "admins", "text": text[:8000]})
+
+    def mail(self, user, first_line, body):
+        self.post({"to": user, "subject": f"[{self.host} GPU]", "text": f"{first_line}\n\n{body}\n"[:8000]})
+
+    def describe(self, item):
+        start, end = item["start"], item["end"]
+        when = format_time(start) if start is not None else "an unknown time"
+        span = format_duration(end - start) if start is not None and end is not None else "?"
+        return f"{item['request_gb']} GB from {when} for {span}"
+
+    def whois(self, ip):
+        now = time.time()
+        hit = self.whois_cache.get(ip)
+        if hit and hit[0] > now:
+            return hit[1]
+        try:
+            r = run(["tailscale", "whois", "--json", str(ip)], timeout=5)
+            data = json.loads(r.stdout) if r.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+            log.warning("tailscale whois %s failed: %s", ip, e)
+            data = None
+        self.whois_cache[ip] = (now + 60, data)
+        return data
+
+    def logins(self):
+        """The email -> username map of the logins file, lowercased, reread at most once a minute."""
+        now = time.time()
+        if self.logins_cache[0] <= now:
+            raw = load_json(self.cfg["logins"], {}) if self.cfg["logins"] else {}
+            self.logins_cache = (now + 60, {str(k).lower(): v for k, v in raw.items()} if isinstance(raw, dict) else {})
+        return self.logins_cache[1]
+
+    def identify(self, handler):
+        conn = handler.connection
+        if conn.family == socket.AF_UNIX:
+            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            return self.local_identity(struct.unpack("3i", creds)[1])
+        ip = plain_ip(ipaddress.ip_address(handler.client_address[0]))
+        if ip.is_loopback:
+            uid = loopback_peer_uid(read_tcp_tables(), handler.client_address[:2], conn.getsockname()[:2])
+            if uid is None:
+                raise ApiError(
+                    403, f"the loopback peer is not in /proc/net/tcp, use the unix socket {self.cfg['socket']} instead"
+                )
+            if uid not in self.proxy_uids:
+                return self.local_identity(uid)
+            ip = forwarded_ip(", ".join(handler.headers.get_all("X-Forwarded-For") or []))
+            if ip is None:
+                raise ApiError(403, "the proxy sent no usable X-Forwarded-For")
+            if ip.is_loopback:
+                served = "the mesh" if self.cfg["tailscale"] else "other machines"
+                raise ApiError(
+                    403,
+                    f"on {self.host} itself use {self.cfg['cli_name']} or the unix socket "
+                    f"{self.cfg['socket']}, the proxy serves {served}",
+                )
+        if self.cfg["tailscale"] and any(ip in net for net in MESH_NETS):
+            check_mesh_peer(ip, self.own_ips())
+            data = self.whois(ip)
+            ident = whois_identity(data, self.logins()) if isinstance(data, dict) else None
+            if not ident:
+                raise ApiError(403, f"tailscale whois names no account on {self.host} or tagged node for {ip}")
+            if not ident["tags"]:
+                try:
+                    pwd.getpwnam(ident["user"])
+                except KeyError:
+                    raise ApiError(403, f"{ident['user']} has no account on {self.host}") from None
+            return make_identity(self.cfg, ident["user"], ident["tags"], mesh=True)
+        if self.cfg["tailscale"]:
+            raise ApiError(
+                403,
+                f"{ip} is neither loopback nor the mesh, connect over the mesh, an ssh -L tunnel or the unix socket",
+            )
+        raise ApiError(403, f"{ip} is not loopback, connect through an ssh -L tunnel or the unix socket")
+
+    def local_identity(self, uid):
+        try:
+            name = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            raise ApiError(403, f"uid {uid} has no user name on {self.host}") from None
+        return make_identity(self.cfg, name, [])
+
+    def tick(self, now):
+        """Run inbox commands, cancel unapproved bookings past their begin, announce new pending ones, push
+        the state snapshot."""
+        self.take_commands()
+        self.publish_maintenance(self.maintenance_store(), now)
+        rows = self.squeue()
+        items = self.items(rows=rows)
+        self.place_claims(rows, items, now)
+        self.refresh_guarantees({i["id"] for i in items if i["kind"] == "booking"})
+        self.refresh_claim_caps(now)
+        self.push_state(now, items)
+        pending = [i for i in items if i["kind"] == "booking" and i["state"] == "pending"]
+        waiting = []
+        for item in pending:
+            if not overdue(item["start"], now):
+                waiting.append(item)
+                continue
+            try:
+                self.auto_cancel(item)
+            except ApiError as e:
+                log.warning("auto-cancel of booking %s failed: %s", item["id"], e)
+        self.announce(waiting)
+
+    def push_state(self, now, items):
+        if not self.cfg["push"] or now - self.pushed < self.cfg["push_s"]:
+            return
+        self.pushed = now
+        body = json.dumps(
+            push_snapshot(self.state(), items, sum(self.pools), disk_usage(self.cfg["disks"]), now)
+        ).encode()
+        for target in self.cfg["push"]:
+            try:
+                with open(target["token_file"]) as f:
+                    token = f.read().strip()
+                req = urllib.request.Request(
+                    target["url"],
+                    data=body,
+                    method="POST",
+                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                )
+                with urllib.request.urlopen(req, timeout=10):
+                    pass
+            except (OSError, urllib.error.URLError) as e:
+                log.warning("push to %s failed: %s", target["url"], e)
+
+    def auto_cancel(self, item):
+        with self.lock:
+            row = self.job(item["id"])
+            if row is None or row["user"] != item["user"] or not held(row) or (classify(row) or ("",))[0] != "booking":
+                return False
+            if not overdue(row["start"] if row["start"] is not None else item["start"], time.time()):
+                return False
+            self.slurm(["scancel", str(item["id"])])
+        self.record_state(item["id"], "auto_cancel")
+        self.record_decision(item["id"], "auto_cancel", "dibs-dashboard", "begin passed unapproved")
+        log.info("booking %s of %s auto-cancelled, nobody approved it before its begin", item["id"], item["user"])
+        self.mail(
+            item["user"],
+            f"GPU booking {item['id']} cancelled, nobody approved it in time",
+            f"Your booking {item['id']} of {self.describe(item)} on {self.host} was not "
+            "approved before its start time, so it was cancelled. Book again with a later "
+            f"start, ideally at least {self.cfg['lead_hint_h']} h ahead: {self.cfg['cli_name']} book",
+        )
+        return True
+
+    def take_commands(self):
+        """Run and remove the approve, protected, deny and maintenance commands left in the inbox."""
+        try:
+            dir_fd = os.open(self.cfg["inbox"], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            log.warning("inbox %s unreadable: %s", self.cfg["inbox"], e)
+            return
+        try:
+            for name in sorted(n for n in os.listdir(dir_fd) if not n.startswith(".")):
+                try:
+                    entry = read_inbox_entry(dir_fd, name, self.cfg["inbox_uid"])
+                except (OSError, ValueError) as e:
+                    log.warning("inbox entry %s refused: %s", name, e)
+                    entry = None
+                try:
+                    os.unlink(name, dir_fd=dir_fd)
+                except OSError as e:
+                    log.warning("inbox entry %s not removed, so not run: %s", name, e)
+                    continue
+                if entry:
+                    self.notify(self.run_command(entry))
+        finally:
+            os.close(dir_fd)
+
+    def run_maintenance(self, entry):
+        """The reply to one maintenance command, run as its sender."""
+        user, action = entry["user"], entry["action"]
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            return f"{user} has no account on {self.host}, maintenance left as it was"
+        ident = make_identity(self.cfg, user, [])
+        if not ident["admin"]:
+            return f"{user} is no GPU admin on {self.host}, maintenance left as it was"
+        failure = "maintenance not scheduled"
+        if action != "maint":
+            failure = f"maintenance {entry['id']} not " + ("cancelled" if action == "maint_cancel" else "ended")
+        try:
+            if action == "maint":
+                body = {
+                    "from": entry["from"],
+                    "for": entry["for"],
+                    "reason": entry["reason"],
+                    "cancel_overlapping": entry["cancel_overlapping"],
+                }
+                return apply_window(self, ident, body, None)[2]
+            return end_window(self, ident, entry["id"], "scheduled" if action == "maint_cancel" else "active")[1]
+        except ApiError as e:
+            return f"{failure}: {e}"
+        except Exception as e:
+            log.exception("%s %s from the inbox", user, action)
+            return f"{failure}, {self.host} failed: {e}"
+
+    def run_command(self, entry):
+        """The reply to one approve, protected, deny or maintenance command, run as its sender."""
+        if entry["action"] in MAINT_ACTIONS:
+            return self.run_maintenance(entry)
+        user, action, job_id, reason = entry["user"], entry["action"], entry["id"], entry["reason"]
+        try:
+            pwd.getpwnam(user)
+        except KeyError:
+            return f"{user} has no account on {self.host}, booking {job_id} left as it was"
+        ident = make_identity(self.cfg, user, [])
+        if not ident["admin"]:
+            return f"{user} is no GPU admin on {self.host}, booking {job_id} left as it was"
+        if action == "deny" and not reason:
+            return f"booking {job_id} not denied, the requester is mailed a reason: deny {job_id} <reason>"
+        try:
+            if action in ("approve", "protect"):
+                body = {"reason": reason or None, "protected": action == "protect"}
+                _, item = post_approve(self, ident, {}, body, job_id)
+                return f"booking {job_id} of {item['user']} {PAST[action]} by {user}"
+            post_deny(self, ident, {}, {"reason": reason, "expect": "pending"}, job_id)
+            return f"booking {job_id} denied by {user}: {reason}"
+        except ApiError as e:
+            return f"booking {job_id} not {PAST[action]}: {e}"
+        except Exception as e:
+            log.exception("%s %s of booking %s from the inbox", user, action, job_id)
+            return f"booking {job_id} not {PAST[action]}, {self.host} failed: {e}"
+
+    def announce(self, pending):
+        path = self.cfg["announced"]
+        memo = load_json(path, {})
+        text, new = announcement(
+            pending,
+            memo if isinstance(memo, dict) else {},
+            time.time(),
+            self.cfg["dashboard_url"],
+            self.describe,
+            self.cfg["chat_commands"],
+            self.cfg["cli_name"],
+        )
+        if text:
+            self.notify(text)
+        if new != memo:
+            write_json(path, new)
+
+
+def push_snapshot(state, items, pool_gb, disk, now):
+    """Pressure, disk and current or coming claims and bookings, for the push targets."""
+    return {
+        "ts": state.get("ts"),
+        "pool_gb": pool_gb,
+        "disk": disk,
+        "pressure": bool(state.get("pressure")),
+        "users_on_gpu": len(
+            {name for c in state.get("cards") or [] for name, u in (c.get("users") or {}).items() if u.get("used_mib")}
+        ),
+        "items": [
+            {k: i[k] for k in ("user", "kind", "state", "request_gb", "grant_gb", "start", "end")}
+            for i in items
+            if i["end"] is None or i["end"] > now
+        ],
+    }
+
+
+def read_inbox_entry(dir_fd, name, uid):
+    """The command in a regular inbox file owned by uid, refusing links, devices, big files and junk."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular file")
+        if st.st_uid != uid:
+            raise ValueError(f"owned by uid {st.st_uid}, not {uid}")
+        data = os.read(fd, INBOX_MAX + 1)
+    finally:
+        os.close(fd)
+    if len(data) > INBOX_MAX:
+        raise ValueError(f"larger than {INBOX_MAX} bytes")
+    entry = json.loads(data)
+    if not inbox_shaped(entry):
+        raise ValueError("not an approve, protected, deny or maintenance command")
+    return entry
+
+
+def inbox_shaped(entry):
+    """True for an inbox entry shaped like a command of a sender."""
+    if not isinstance(entry, dict) or not isinstance(entry.get("user"), str):
+        return False
+    action = entry.get("action")
+    if action == "maint":
+        return all(isinstance(entry.get(k), str) for k in ("from", "for", "reason")) and isinstance(
+            entry.get("cancel_overlapping"), bool
+        )
+    if action in PAST or action in MAINT_ACTIONS:
+        return type(entry.get("id")) is int and isinstance(entry.get("reason"), str)
+    return False
+
+
+def reply_hint(item, chat, cli="dibs"):
+    """How to decide a pending booking, offering protection only when the requester asked for it."""
+    if not item["protect"]:
+        how = 'Reply "approve {0}" or "deny {0} <reason>"' if chat else "Approve: " + cli + " approve {0}"
+        return how.format(item["id"])
+    how = (
+        'Reply "approve {0}", "protected {0}" or "deny {0} <reason>"'
+        if chat
+        else f"Approve: {cli} approve {{0}} or {cli} protected {{0}}"
+    )
+    return f"Protection asked: {item['protect']}. {how.format(item['id'])}"
+
+
+def announcement(pending, memo, now, url, describe, chat=False, cli="dibs"):
+    """(message or None, new memo) for the pending bookings not announced yet."""
+    seen = {int(k): v for k, v in (memo.get("seen") or {}).items()}
+    done = set(memo.get("done") or [])
+    for item in pending:
+        seen.setdefault(item["id"], now)
+    ready = [i for i in pending if i["id"] not in done and (i["note"] or now - seen[i["id"]] >= REGISTER_GRACE_S)]
+    last = memo.get("last", 0)
+    text = None
+    if ready and now - last >= ANNOUNCE_GAP_S:
+        lines = [
+            f"{i['user']} asks for {describe(i)}: {i['note'] or '(no note)'}. {reply_hint(i, chat, cli)}"
+            for i in ready[:ANNOUNCE_MAX]
+        ]
+        if len(ready) > ANNOUNCE_MAX:
+            lines.append(f"and {len(ready) - ANNOUNCE_MAX} more")
+        text = "\n".join([*lines, f"Pending bookings: {url}"])
+        done |= {i["id"] for i in ready}
+        last = now
+    live = {i["id"] for i in pending}
+    return text, {"seen": {str(k): v for k, v in seen.items() if k in live}, "done": sorted(done & live), "last": last}
+
+
+def need_int(body, key, low, required=True):
+    value = body.get(key)
+    if value is None and not required:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < low:
+        raise ApiError(400, f'"{key}" must be a whole number of at least {low}')
+    return value
+
+
+def need_str(body, key, required=True):
+    value = body.get(key)
+    if value is None and not required:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ApiError(400, f'"{key}" must be a non-empty string')
+    return value.strip()
+
+
+def need_text(body, key, required, missing=None):
+    """A one-line note or reason of at most TEXT_MAX characters, None when absent."""
+    value = body.get(key)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        if required:
+            raise ApiError(400, missing or f'"{key}" is required')
+        return None
+    if not isinstance(value, str):
+        raise ApiError(400, f'"{key}" must be a string')
+    if CONTROL.search(value):
+        raise ApiError(400, f'"{key}" must be one line of text without control characters')
+    value = value.strip()
+    if len(value) > TEXT_MAX:
+        raise ApiError(400, f'"{key}" is at most {TEXT_MAX} characters')
+    return value
+
+
+def need_protect(body, kind):
+    """The requester's reason to protect a booking from VRAM slashing, None when not asked."""
+    protect = need_text(body, "protect", False)
+    if protect and kind != "booking":
+        raise ApiError(400, '"protect" exists for bookings only, claims cannot ask for protection from VRAM slashing')
+    return protect
+
+
+def need_command(body):
+    command = body.get("command")
+    if command is not None and (
+        not isinstance(command, list)
+        or not command
+        or not all(isinstance(a, str) and a and "\0" not in a for a in command)
+    ):
+        raise ApiError(400, '"command" must be a non-empty list of non-empty strings without NUL')
+    if command and len(shlex.join(command)) > COMMAND_MAX:
+        raise ApiError(
+            400,
+            f'"command" is longer than {COMMAND_MAX} characters once quoted, put it in a script and pass the script',
+        )
+    return command
+
+
+def query_duration(query, key, default, cap=SINCE_MAX_S):
+    try:
+        value = parse_duration(query.get(key, default))
+    except ValueError as e:
+        raise ApiError(400, f"{key}: {e}") from None
+    if value > cap:
+        raise ApiError(400, f"{key} is at most {format_duration(cap)}")
+    return value
+
+
+def find(items, job_id, kind):
+    for item in items:
+        if item["id"] == job_id:
+            if item["kind"] != kind:
+                raise ApiError(
+                    404, f"job {job_id} is a {item['kind']}, not a {kind}, use /api/v1/{item['kind']}s/{job_id}"
+                )
+            return item
+    raise ApiError(404, f"no {kind} {job_id} in the queue, GET /api/v1/bookings lists them")
+
+
+def check_job(row, job_id, kind, user):
+    """The fresh squeue row of job_id, refused unless it is still a kind owned by user."""
+    if row is None:
+        raise ApiError(404, f"{kind} {job_id} is no longer in the queue")
+    if (classify(row) or ("",))[0] != kind:
+        raise ApiError(409, f"job {job_id} is no longer a {kind}")
+    if row["user"] != user:
+        raise ApiError(409, f"job {job_id} now belongs to {row['user']}, not {user}")
+    return row
+
+
+def me_of(ident):
+    return {"user": ident["user"], "admin": ident["admin"]}
+
+
+def get_page(app, ident, query, body):
+    try:
+        with open(app.cfg["page"], "rb") as f:
+            return 200, f.read()
+    except OSError:
+        raise ApiError(404, f"no page at {app.cfg['page']}, the API is under /api/v1") from None
+
+
+def me_doc(app, ident):
+    """me_of plus the caller's claim waste and longest claim."""
+    return dict(me_of(ident), claim_waste=app.waste.get(ident["user"]), claim_max_s=app.claim_cap(ident["user"]))
+
+
+def get_me(app, ident, query, body):
+    return 200, me_doc(app, ident)
+
+
+def get_state(app, ident, query, body):
+    data = app.state()
+    if "ts" not in data:
+        return 503, {"error": "the watchdog has not published the card state yet, try again in a minute"}
+    data["me"] = me_doc(app, ident)
+    data["maintenance"] = app.maintenance_docs(time.time())
+    data["disk"] = disk_usage(app.cfg["disks"])
+    if app.cfg["dashboard_url"]:
+        data["dashboard_url"] = app.cfg["dashboard_url"]
+    return 200, data
+
+
+def get_bookings(app, ident, query, body):
+    try:
+        low = float(query["from"]) if "from" in query else None
+        high = float(query["to"]) if "to" in query else None
+        if not all(v is None or 0 <= v <= SERVER_MAX_EPOCH for v in (low, high)):
+            raise ValueError
+    except ValueError:
+        raise ApiError(400, '"from" and "to" are unix seconds') from None
+    live = app.items(ident["user"])
+    items = [
+        i
+        for i in live
+        if (low is None or i["end"] is None or i["end"] >= low)
+        and (high is None or i["start"] is None or i["start"] <= high)
+    ]
+    if low is not None:
+        items += ended_items(app.db_ended(low, high), {i["id"] for i in live}, ident["user"])
+    return 200, {"items": items}
+
+
+def submit(app, ident, body, kind):
+    if ident["tags"] or not ident["known"]:
+        raise ApiError(403, "submitting needs a user account on this box, mesh tags cannot own jobs")
+    user = ident["user"]
+    plan = body.get("plan", False)
+    if not isinstance(plan, bool):
+        raise ApiError(400, '"plan" must be true or false')
+    gb = need_int(body, "gb", 1)
+    check_size(gb, app.pools)
+    if not isinstance(body.get("for"), str):
+        raise ApiError(400, f'"for" is required, a duration like {DURATION_FORMS}')
+    try:
+        dur = parse_duration(body["for"])
+    except ValueError as e:
+        raise ApiError(400, f'"for": {e}') from None
+    if dur <= 0:
+        raise ApiError(400, '"for" must be more than 0')
+    if kind == "claim":
+        dur = min(dur, app.claim_cap(user))
+    elif dur > app.cfg["booking_max_s"]:
+        raise ApiError(400, f'"for" must be at most {format_duration(app.cfg["booking_max_s"])} for a booking')
+    now = time.time()
+    when = body.get("from")
+    if when is None and kind == "booking":
+        raise ApiError(400, f'"from" is required for a booking, use {WHEN_FORMS}')
+    if when is not None and not isinstance(when, str):
+        raise ApiError(400, f'"from" must be a string, use {WHEN_FORMS}')
+    try:
+        start = parse_when(when, now) if when else now
+    except ValueError as e:
+        raise ApiError(400, f'"from": {e}') from None
+    if kind == "booking" and start <= now:
+        raise ApiError(400, '"from" must be in the future for a booking, it is approved before it starts')
+    if start < now - 60:
+        raise ApiError(400, '"from" is in the past')
+    if start > now + FROM_MAX_S:
+        raise ApiError(400, f'"from" is at most {FROM_MAX_S // 86400} days ahead')
+    note = need_text(body, "note", kind == "booking", '"note" is required for a booking, say what the GPU is for')
+    protect = need_protect(body, kind)
+    command = need_command(body)
+    cwd = need_str(body, "cwd", required=False)
+    if cwd and (not cwd.startswith("/") or CONTROL.search(cwd)):
+        raise ApiError(400, '"cwd" must be an absolute path without control characters')
+    cpus = need_int(body, "cpus", 1, required=False)
+    mem_gb = need_int(body, "mem_gb", 1, required=False)
+    windows = app.maintenance_store()["windows"]
+    if kind == "claim":
+        dur = claim_clamp(windows, start, dur, now, app.host)
+    else:
+        booking_clash(
+            windows, start, start + dur, now, f"a booking from {format_time(start)} for {format_duration(dur)}"
+        )
+    minutes = int(-(-dur // 60))
+    begin = slurm_begin(start, now)
+    if kind == "booking":
+        card, free = place("booking", gb, start, start + dur, app.items(), app.pools, now)
+        if card is None:
+            raise ApiError(409, no_fit(gb, start, start + dur, free, app.pools, app.cfg["cli_name"]))
+    if plan:
+        return 200, {"gb": gb, "minutes": minutes, "begin_s": int(begin[4:]) if begin else None}
+    argv = sbatch_argv(
+        pwd.getpwnam(user).pw_dir, kind, gb, minutes, begin, command, cwd, cpus, mem_gb, app.cfg["cli_name"]
+    )
+    if member(user, app.cfg["groups"]["admins"]):
+        raise ApiError(403, f"admins submit from a shell on the box: {app.cfg['cli_name']} claim/book there")
+    job_id = app.submit_as(user, argv)
+    if kind == "claim":
+        card = app.bind_new_claim(job_id, gb, start, start + dur, now)
+    app.record_submission(
+        job_id,
+        user,
+        kind,
+        gb,
+        note,
+        protect,
+        command,
+        start,
+        start + dur,
+        now,
+        "pending" if kind == "booking" else "running",
+        card,
+    )
+    log.info(
+        "%s submitted %s %s: %s GB from %s for %s on GPU %s",
+        user,
+        kind,
+        job_id,
+        gb,
+        format_time(start),
+        format_duration(dur),
+        card,
+    )
+    return 201, {
+        "id": job_id,
+        "user": user,
+        "kind": kind,
+        "request_gb": gb,
+        "grant_gb": None,
+        "state": "pending",
+        "start": start,
+        "end": start + dur,
+        "note": note,
+        "has_command": bool(command),
+        "protect": protect,
+        "protected": False,
+        "card": card,
+        "mine": True,
+        "device": device_of(app.state(), card),
+    }
+
+
+def post_claim(app, ident, query, body):
+    return submit(app, ident, body, "claim")
+
+
+def post_booking(app, ident, query, body):
+    return submit(app, ident, body, "booking")
+
+
+def post_registration(app, ident, query, body):
+    if ident["tags"] or not ident["known"]:
+        raise ApiError(403, "registering needs a user account on this box, mesh tags cannot own jobs")
+    job_id = need_int(body, "id", 1)
+    kind = body.get("kind")
+    if kind not in PARTITION:
+        raise ApiError(400, '"kind" must be "claim" or "booking"')
+    note = need_text(body, "note", False)
+    protect = need_protect(body, kind)
+    command = need_command(body)
+    row = app.job(job_id)
+    if row is None:
+        raise ApiError(404, f"no job {job_id} in the queue, register right after sbatch")
+    if row["user"] != ident["user"]:
+        raise ApiError(403, f"job {job_id} belongs to {row['user']}, register your own jobs only")
+    kc = classify(row)
+    if not kc or kc[0] != kind:
+        raise ApiError(
+            409,
+            f"job {job_id} is not a {kind}: a claim runs in {PARTITION['claim']} with "
+            f"--comment=gpu:N, a booking in {PARTITION['booking']} with --gres=shard:N",
+        )
+    if row["submit"] is not None and time.time() - row["submit"] > REGISTER_WINDOW_S:
+        raise ApiError(
+            409,
+            f"job {job_id} was submitted more than {REGISTER_WINDOW_S // 60} minutes ago, register right after sbatch",
+        )
+    if registered((app.db_notes([job_id]).get(job_id) or {}).get("submitted"), row["submit"]):
+        raise ApiError(409, f"job {job_id} is already registered")
+    now = time.time()
+    state = app.state()
+    with app.lock:
+        items = app.items()
+        notes = {job_id: {"note": note, "has_command": bool(command), "protect_reason": protect}}
+        item = build_items([row], state, notes, ident["user"], len(app.cfg["cards"]))[0]
+        card = row_card(row)
+        if card is None and (kind == "claim" or held(row)):
+            start, end = window(item, now)
+            card, _ = place(kind, kc[1], start, end, items, app.pools, now, skip=job_id)
+            if kind == "claim" and card is not None and not app.bind_claim(job_id, kc[1], card):
+                card = None
+        item = dict(item, card=card if card is not None else item["card"])
+    app.record_submission(
+        job_id,
+        row["user"],
+        kind,
+        kc[1],
+        note,
+        protect,
+        command,
+        item["start"],
+        item["end"],
+        row["submit"] or now,
+        table_state(item),
+        item["card"],
+    )
+    log.info("%s registered %s %s on GPU %s", ident["user"], kind, job_id, item["card"])
+    return 201, dict(item, device=device_of(state, item["card"]))
+
+
+def cancel(app, ident, job_id, kind):
+    item = find(app.items(), job_id, kind)
+    if item["user"] != ident["user"] and not ident["admin"]:
+        raise ApiError(403, f"{kind} {job_id} belongs to {item['user']}, only they or an admin can cancel it")
+    with app.lock:
+        row = check_job(app.job(job_id), job_id, kind, item["user"])
+        app.slurm(["scancel", str(job_id)])
+    app.record_state(job_id, cancelled_state(row))
+    log.info("%s cancelled %s %s of %s", ident["user"], kind, job_id, item["user"])
+    return 200, {"id": job_id, "state": "cancelled"}
+
+
+def modify_plan(item, row, gb, dur, claim_max_s, pools, now, cli="dibs"):
+    """(scontrol update fields, bookings table columns, guarantee limit MiB or None) to shrink a job or move a claim."""
+    kind, job_id = item["kind"], item["id"]
+    start = row["start"] if row["start"] is not None else item["start"]
+    fields, cols, limit = [], {}, None
+    if dur is not None:
+        if kind == "booking" and row["limit_s"] is not None and dur > row["limit_s"]:
+            raise ApiError(
+                409,
+                f"booking {job_id} runs {format_duration(row['limit_s'])}, a booking can only get "
+                "shorter, book again for more time",
+            )
+        if kind == "claim" and dur > claim_max_s:
+            raise ApiError(
+                409,
+                f"claims of {item['user']} run at most {format_duration(claim_max_s)} from their "
+                "start right now, claim again when it ends",
+            )
+        if not row["pending"] and start is not None and start + dur <= now + 60:
+            raise ApiError(
+                409,
+                f"{kind} {job_id} started {format_time(start)}, so it would already be over, "
+                f"cancel it instead: {cli} cancel {job_id}",
+            )
+        fields.append(f"TimeLimit={math.ceil(dur / 60)}")
+        if start is not None:
+            cols["end"] = start + dur
+    if gb is not None:
+        check_size(gb, pools)
+        card = row_card(row)
+        if card is not None and len(pools) > 1 and gb > pools[card]:
+            raise ApiError(
+                409,
+                f"{kind} {job_id} is on GPU {card}, whose pool is {pools[card]} GB, ask for "
+                f"{pools[card]} GB or less, or cancel it and {kind} again for a bigger card",
+            )
+        if kind == "claim":
+            fields.append(f"Comment=gpu:{gb}" if card is None else bind_field(kind, gb, card))
+            cols["request_mib"] = gb * MIB_PER_GB
+        else:
+            held_gb = item["request_gb"] if row["pending"] or item["grant_gb"] is None else item["grant_gb"]
+            if gb > held_gb:
+                raise ApiError(
+                    409,
+                    f"booking {job_id} holds {held_gb:g} GB, a booking can only get smaller, "
+                    "book again for more memory",
+                )
+            if row["pending"]:
+                fields.append(f"TresPerNode=gres/shard:{gb}" if card is None else bind_field(kind, gb, card))
+                cols["request_mib"] = gb * MIB_PER_GB
+            else:
+                limit = gb * MIB_PER_GB
+    return fields, cols, limit
+
+
+def modify(app, ident, job_id, kind, body):
+    gb = need_int(body, "gb", 1, required=False)
+    dur = None
+    if body.get("for") is not None:
+        if not isinstance(body["for"], str):
+            raise ApiError(400, f'"for" must be a duration like {DURATION_FORMS}')
+        try:
+            dur = parse_duration(body["for"])
+        except ValueError as e:
+            raise ApiError(400, f'"for": {e}') from None
+        if dur <= 0:
+            raise ApiError(400, '"for" must be more than 0')
+    if gb is None and dur is None:
+        raise ApiError(400, 'give "gb", "for" or both, e.g. {"gb": 8, "for": "6h"}')
+    item = find(app.items(), job_id, kind)
+    if item["user"] != ident["user"] and not ident["admin"]:
+        raise ApiError(403, f"{kind} {job_id} belongs to {item['user']}, only they or an admin can modify it")
+    with app.lock:
+        row = check_job(app.job(job_id), job_id, kind, item["user"])
+        now = time.time()
+        fields, cols, limit = modify_plan(
+            item, row, gb, dur, app.claim_cap(item["user"]), app.pools, now, app.cfg["cli_name"]
+        )
+        if dur is not None:
+            begin = row["start"] if row["start"] is not None else item["start"]
+            if begin is None:
+                begin = now
+            if item["end"] is None or begin + dur > item["end"]:
+                booking_clash(
+                    app.maintenance_store()["windows"],
+                    begin,
+                    begin + dur,
+                    now,
+                    f"{kind} {job_id} with {format_duration(dur)}",
+                )
+        if fields:
+            app.slurm(["scontrol", "update", f"JobId={job_id}", *fields])
+    if cols:
+        app.record_change(job_id, cols)
+    if limit is not None:
+        app.record_limit(job_id, limit)
+        app.refresh_guarantees()
+    log.info(
+        "%s modified %s %s of %s: %s",
+        ident["user"],
+        kind,
+        job_id,
+        item["user"],
+        " ".join(fields + ([f"guarantee={limit}MiB"] if limit is not None else [])),
+    )
+    item = find(app.items(), job_id, kind)
+    if limit is not None:
+        item = dict(item, grant_gb=min(item["grant_gb"] or gb, gb))
+    return 200, item
+
+
+def post_claim_change(app, ident, query, body, job_id):
+    return modify(app, ident, int(job_id), "claim", body)
+
+
+def post_booking_change(app, ident, query, body, job_id):
+    return modify(app, ident, int(job_id), "booking", body)
+
+
+def delete_claim(app, ident, query, body, job_id):
+    return cancel(app, ident, int(job_id), "claim")
+
+
+def delete_booking(app, ident, query, body, job_id):
+    return cancel(app, ident, int(job_id), "booking")
+
+
+def get_history(app, ident, query, body):
+    now = time.time()
+    since = utc(now - query_duration(query, "since", "30d"))
+    user = query.get("user")
+    where, args = "COALESCE(`end`, `start`, submitted) >= %s", [since]
+    swhere, sargs = "kind = 'unreserved' AND ts >= %s", [since]
+    wwhere, wargs = "kind = 'claim' AND ts >= %s", [utc(now - WASTE_WINDOW_S)]
+    if user:
+        where += " AND `user` = %s"
+        swhere += " AND `user` = %s"
+        wwhere += " AND `user` = %s"
+        args.append(user)
+        sargs.append(user)
+        wargs.append(user)
+    rows = app.db_query(
+        f"SELECT * FROM bookings WHERE {where} ORDER BY COALESCE(`start`, submitted) DESC LIMIT {HISTORY_MAX}", args
+    )
+    unreserved = app.db_query(
+        f"SELECT `user`, SUM(used_avg_mib) AS mib FROM samples WHERE {swhere} GROUP BY `user`", sargs
+    )
+    claimed = app.db_query(f"SELECT `user`, ts, grant_mib, sm_idle_pct FROM samples WHERE {wwhere}", wargs)
+    waste = claim_waste(claimed, now, app.cfg["rollup_min"])
+    return 200, {
+        "items": visible_rows([protection(r) for r in rows], ident),
+        "totals": history_totals(rows, unreserved, now, app.cfg["rollup_min"], waste),
+    }
+
+
+def get_series(app, ident, query, body, job_id):
+    if int(job_id) == 0:
+        raise ApiError(404, "job ids start at 1, unreserved use is under GET /api/v1/usage")
+    rows = app.db_query(
+        f"SELECT ts, {SUMMED_SAMPLES} FROM samples WHERE job_id = %s GROUP BY ts ORDER BY ts", (int(job_id),)
+    )
+    return 200, {"items": rows}
+
+
+def get_usage(app, ident, query, body):
+    since = utc(time.time() - query_duration(query, "since", "7d", USAGE_SINCE_MAX_S))
+    where, args = "ts >= %s", [since]
+    if query.get("user"):
+        where += " AND `user` = %s"
+        args.append(query["user"])
+    rows = app.db_query(
+        f"SELECT ts, `user`, job_id, kind, {SUMMED_SAMPLES} FROM samples WHERE {where} "
+        f"GROUP BY ts, `user`, job_id, kind ORDER BY ts, `user`, job_id LIMIT {USAGE_MAX}",
+        args,
+    )
+    return 200, {"items": rows}
+
+
+def requester_stats(app, user, now):
+    try:
+        rows = app.db_query(
+            "SELECT * FROM bookings WHERE `user` = %s AND kind = 'booking' AND submitted >= %s",
+            (user, utc(now - 30 * 86400)),
+        )
+    except Exception as e:
+        log.warning("reading %s's bookings failed: %s", user, e)
+        return None
+    booked = sum(gb_hours(r, now) for r in rows)
+    idle = sum(gb_hours(r, now) * (r.get("idle_pct") or 0) / 100 for r in rows)
+    return {
+        "bookings": len(rows),
+        "booked_gb_hours": round(booked, 1),
+        "idle_pct": round(idle / booked * 100) if booked else None,
+    }
+
+
+def get_pending(app, ident, query, body):
+    now = time.time()
+    items = app.items(ident["user"])
+    pools = app.pools
+    out = []
+    for item in items:
+        if item["kind"] != "booking" or item["state"] != "pending":
+            continue
+        start, end = window(item, now)
+        card, free = place(
+            "booking", item["request_gb"], start, end, items, pools, now, skip=item["id"], keep=item["card"]
+        )
+        best = card if card is not None else max(range(len(pools)), key=lambda c: (free[c], -c))
+        out.append(
+            dict(
+                item,
+                card=item["card"] if card is None else card,
+                fits=card is not None,
+                overlap_gb=pools[best] - free[best] + item["request_gb"],
+                requester_30d=requester_stats(app, item["user"], now),
+            )
+        )
+    return 200, {"items": out}
+
+
+def check_protection(item, protect):
+    """Refuse to approve with protection a booking whose requester did not ask for it."""
+    if protect and not item["protect"]:
+        raise ApiError(
+            409, f'booking {item["id"]} did not ask for protection from VRAM slashing, approve it without "protected"'
+        )
+
+
+def approval_mail(item, what, admin, reason):
+    """(first line, body) of the mail telling the requester their booking was approved."""
+    if item["protected"]:
+        how = " with protection from VRAM slashing, it keeps the full booking even while it uses less"
+    elif item["protect"]:
+        how = ". Protection from VRAM slashing was not granted, it may be cut while it uses much less than booked"
+    else:
+        how = ""
+    return (
+        f"GPU booking {item['id']} approved" + (" with protection" if item["protected"] else ""),
+        f"Your booking {item['id']} of {what} was approved by {admin}{how}." + (f" Reason: {reason}" if reason else ""),
+    )
+
+
+def approve_refusal(job_id, gb, free, pools):
+    """Why approving booking job_id of gb fits on no card, and what to do instead."""
+    if len(pools) == 1:
+        return (
+            f"approving booking {job_id} puts {pools[0] - free[0] + gb} GB of bookings on the card at once, "
+            f"the pool is {pools[0]} GB. Deny it, or cancel an overlapping booking first"
+        )
+    return (
+        f"booking {job_id} of {gb} GB fits on no card beside the approved bookings, so it cannot be approved: "
+        f"{free_text(free, pools)}. Deny it, or cancel an overlapping booking first"
+    )
+
+
+def post_approve(app, ident, query, body, job_id):
+    job_id = int(job_id)
+    reason = need_text(body, "reason", False)
+    protect = body.get("protected")
+    if protect is not None and not isinstance(protect, bool):
+        raise ApiError(400, '"protected" must be true or false')
+    protect = protect is True
+    item = find(app.items(), job_id, "booking")
+    check_protection(item, protect)
+    with app.lock:
+        row = check_job(app.job(job_id), job_id, "booking", item["user"])
+        if not held(row):
+            state = "running" if not row["pending"] else "approved"
+            raise ApiError(409, f"booking {job_id} is {state}, only pending bookings can be approved")
+        now = time.time()
+        start = row["start"] if row["start"] is not None else item["start"]
+        if overdue(start, now):
+            raise ApiError(
+                409,
+                f"booking {job_id} has no begin time or it has passed, it is cancelled "
+                "automatically, the requester has to book again",
+            )
+        end = start + row["limit_s"] if row["limit_s"] is not None else float("inf")
+        booking_clash(app.maintenance_store()["windows"], start, end, now, f"booking {job_id}")
+        gb, pools = classify(row)[1], app.pools
+        items = app.items()
+        proposed = next((i["card"] for i in items if i["id"] == job_id), item["card"])
+        card, free = place("booking", gb, start, end, items, pools, now, skip=job_id, keep=proposed)
+        if card is None:
+            raise ApiError(409, approve_refusal(job_id, gb, free, pools))
+        app.slurm(["scontrol", "update", f"JobId={job_id}", bind_field("booking", gb, card)])
+        app.slurm(["scontrol", "release", str(job_id)])
+    app.record_state(job_id, "approved")
+    app.record_card(job_id, card)
+    if protect:
+        app.record_protected(job_id)
+        app.refresh_guarantees()
+    app.record_decision(job_id, "approve", ident["user"], reason)
+    log.info(
+        "%s approved booking %s of %s on GPU %s%s",
+        ident["user"],
+        job_id,
+        item["user"],
+        card,
+        " with protection" if protect else "",
+    )
+    item = dict(
+        item,
+        state="approved",
+        start=start,
+        end=None if end == float("inf") else end,
+        protected=protect,
+        card=card,
+        mine=item["user"] == ident["user"],
+    )
+    app.mail(item["user"], *approval_mail(item, f"{app.describe(item)} on {app.host}", ident["user"], reason))
+    return 200, item
+
+
+def post_deny(app, ident, query, body, job_id):
+    job_id = int(job_id)
+    reason = need_text(body, "reason", True, '"reason" is required, the requester is mailed it')
+    expect = body.get("expect")
+    if expect not in (None, "pending", "approved"):
+        raise ApiError(400, '"expect" must be "pending" or "approved"')
+    item = find(app.items(), job_id, "booking")
+    with app.lock:
+        row = check_job(app.job(job_id), job_id, "booking", item["user"])
+        if not row["pending"]:
+            raise ApiError(
+                409,
+                f"booking {job_id} is running, only pending or approved bookings can be "
+                f"denied, cancel it with DELETE /api/v1/bookings/{job_id}",
+            )
+        if expect is not None and expect != ("pending" if held(row) else "approved"):
+            raise ApiError(409, f"booking {job_id} is no longer {expect}, reload and review it again")
+        app.slurm(["scancel", str(job_id)])
+    app.record_state(job_id, "denied")
+    app.record_decision(job_id, "deny", ident["user"], reason)
+    log.info("%s denied booking %s of %s: %s", ident["user"], job_id, item["user"], reason)
+    app.mail(
+        item["user"],
+        f"GPU booking {job_id} denied",
+        f"Your booking {job_id} of {app.describe(item)} on {app.host} was denied by {ident['user']}: {reason}",
+    )
+    return 200, {"id": job_id, "state": "denied"}
+
+
+def get_decisions(app, ident, query, body):
+    since = utc(time.time() - query_duration(query, "since", "30d"))
+    return 200, {"items": app.db_query("SELECT * FROM decisions WHERE ts >= %s ORDER BY ts DESC", (since,))}
+
+
+def series_bucket_s(span_s):
+    """Whole-minute bucket length that cuts span_s into fewer than SERIES_POINTS buckets."""
+    return max(60, -(-(int(span_s) + 1) // SERIES_POINTS) + 59) // 60 * 60
+
+
+def bucket_rows(rows, since, bucket_s):
+    """Replace each row's bucket index b with the bucket start in epoch seconds."""
+    return [dict({k: v for k, v in r.items() if k != "b"}, ts=since + int(r["b"]) * bucket_s) for r in rows]
+
+
+def server_doc(latest, series, now):
+    """The newest host sample with the stale flag and the series, only the flag and series without a sample."""
+    if not latest:
+        return {"stale": True, "series": series}
+    return dict(latest[0], stale=now - latest[0]["ts"] > STALE_S, series=series)
+
+
+def get_server(app, ident, query, body):
+    now = time.time()
+    span = query_duration(query, "since", "24h", SERVER_SINCE_MAX_S)
+    since = int(now - span)
+    bucket_s = series_bucket_s(span)
+    latest = app.db_query("SELECT * FROM host_samples ORDER BY ts DESC LIMIT 1")
+    rows = app.db_query(
+        f"SELECT {BUCKET_SQL} AS b, CAST(ROUND(AVG(cpu_milli)) AS SIGNED) AS cpu_milli, "
+        "CAST(ROUND(AVG(cpu_total_milli)) AS SIGNED) AS cpu_total_milli, "
+        "CAST(ROUND(AVG(mem_total_mib)) AS SIGNED) AS mem_total_mib, "
+        "CAST(ROUND(AVG(mem_avail_mib)) AS SIGNED) AS mem_avail_mib, "
+        "CAST(ROUND(AVG(swap_total_mib)) AS SIGNED) AS swap_total_mib, "
+        "CAST(ROUND(AVG(swap_used_mib)) AS SIGNED) AS swap_used_mib, "
+        "MAX(load1) AS load1, MAX(psi_mem_full) AS psi_mem_full, "
+        "ROUND(AVG(psi_io_full), 2) AS psi_io_full, ROUND(AVG(psi_cpu_some), 2) AS psi_cpu_some "
+        "FROM host_samples WHERE ts >= %s GROUP BY b ORDER BY b",
+        (utc(since), bucket_s, utc(since)),
+    )
+    return 200, server_doc(latest, bucket_rows(rows, since, bucket_s), now)
+
+
+def check_flaw(rows, slow_ms):
+    """Why one minute's checks of a host were not clean, empty when they were."""
+    failed = sorted({name for name, ok, _ in rows if not ok})
+    if failed:
+        return " and ".join(CHECK_LABEL[n] for n in failed) + " not answering"
+    return "slow" if any(ms >= slow_ms for _, _, ms in rows) else ""
+
+
+def dead_gaps(alive):
+    """Maximal runs of consecutive False in a list, as (first, last) indexes."""
+    gaps, start = [], None
+    for i, a in enumerate([*alive, True]):
+        if not a and start is None:
+            start = i
+        elif a and start is not None:
+            gaps.append((start, i - 1))
+            start = None
+    return gaps
+
+
+def classify_minutes(host, minutes, checks, beats, samples, boots, primary, slow_ms=SLOW_MS, psi_limit=PSI_LIMIT):
+    """A (state, reason) per consecutive epoch minute from checks, beats, samples and reboot times."""
+    seen = [*checks, *beats, *samples]
+    first = min(seen) if seen else None
+    out = [("unknown", "")] * len(minutes)
+    live = [i for i, m in enumerate(minutes) if first is not None and m >= first]
+    if not primary:
+        for i in live:
+            rows = checks.get(minutes[i])
+            if rows is None:
+                continue
+            flaw = check_flaw(rows, slow_ms)
+            if all(not ok for _, ok, _ in rows):
+                out[i] = ("down", flaw)
+            else:
+                out[i] = ("degraded", flaw) if flaw else ("up", "")
+        return out
+    alive = [minutes[i] in beats or minutes[i] in samples or minutes[i] in checks for i in live]
+    for lo, hi in dead_gaps(alive):
+        begin, end = minutes[live[lo]] * 60, (minutes[live[hi]] + 1) * 60
+        if any(begin <= b < end + REBOOT_GRACE_S for b in boots):
+            verdict = ("down", "no heartbeat, rebooted")
+        else:
+            verdict = ("degraded", "no heartbeat, no reboot")
+        for i in live[lo : hi + 1]:
+            out[i] = verdict
+    for i, a in zip(live, alive):
+        m = minutes[i]
+        if not a:
+            continue
+        flaw = check_flaw(checks[m], slow_ms) if m in checks else ""
+        if samples.get(m, 0) >= psi_limit:
+            out[i] = ("degraded", "memory pressure")
+        elif flaw:
+            out[i] = ("degraded", flaw)
+        else:
+            out[i] = ("up", "")
+    return out
+
+
+def uptime_summary(host, minutes, states):
+    """A host's percentages over known minutes, minute counts per UTC day and merged incidents, newest first."""
+    total = dict.fromkeys(STATES, 0)
+    days = {}
+    incidents = []
+    for m, (state, reason) in zip(minutes, states):
+        total[state] += 1
+        day = dt.datetime.fromtimestamp(m * 60, dt.timezone.utc).strftime("%Y-%m-%d")
+        days.setdefault(day, dict.fromkeys(STATES, 0))[state] += 1
+        if state in ("degraded", "down"):
+            last = incidents[-1] if incidents else None
+            if last and last["end"] == m * 60:
+                last["end"] += 60
+                last["state"] = "down" if "down" in (state, last["state"]) else state
+                if reason not in last["reason"].split(REASON_SEP):
+                    last["reason"] += REASON_SEP + reason
+            else:
+                incidents.append({"start": m * 60, "end": m * 60 + 60, "state": state, "reason": reason})
+    known = total["up"] + total["degraded"] + total["down"]
+
+    def pct(n, of):
+        return round(n * 100 / of, 2) if of else None
+
+    return {
+        "host": host,
+        "up_pct": pct(total["up"] + total["degraded"], known),
+        "degraded_pct": pct(total["degraded"], known),
+        "down_pct": pct(total["down"], known),
+        "unknown_pct": pct(total["unknown"], len(minutes)),
+        "days": [dict(day=d, **c) for d, c in sorted(days.items())],
+        "incidents": sorted(incidents, key=lambda i: -i["start"])[:INCIDENTS_MAX],
+    }
+
+
+def checks_by_host(rows):
+    out = {}
+    for r in rows:
+        out.setdefault(r["host"], {}).setdefault(int(r["ts"]) // 60, []).append((r["check_name"], r["ok"], r["ms"]))
+    return out
+
+
+def get_uptime(app, ident, query, body):
+    now = time.time()
+    span = query_duration(query, "since", "30d", SERVER_SINCE_MAX_S)
+    cached = app.uptime_cache
+    if cached and cached[0] == span and now - cached[1] < UPTIME_CACHE_S:
+        return 200, cached[2]
+    doc = uptime_doc(app, now, span)
+    app.uptime_cache = (span, now, doc)
+    return 200, doc
+
+
+def uptime_doc(app, now, span):
+    """Uptime of this machine over the last span seconds."""
+    since_min = int(now - span) // 60
+    minutes = list(range(since_min, int(now) // 60))
+    since = utc(since_min * 60)
+    by_host = checks_by_host(
+        app.db_query(
+            "SELECT ts, host, check_name, ok, ms FROM uptime_checks WHERE ts >= %s AND host = %s ORDER BY ts",
+            (since, app.host),
+        )
+    )
+    if not by_host:
+        return {"hosts": []}
+    host, checks = next(iter(by_host.items()))
+    beats = {
+        int(r["ts"]) // 60 for r in app.db_query("SELECT ts FROM beats WHERE ts >= %s AND host = %s", (since, host))
+    }
+    samples = {
+        int(r["ts"]) // 60: r["psi_mem_full"]
+        for r in app.db_query("SELECT ts, psi_mem_full FROM host_samples WHERE ts >= %s", (since,))
+    }
+    boots = [
+        r["ts"]
+        for r in app.db_query(
+            "SELECT ts FROM server_events WHERE kind = 'reboot' AND ts >= %s", (utc(since_min * 60 - REBOOT_GRACE_S),)
+        )
+    ]
+    states = classify_minutes(host, minutes, checks, beats, samples, boots, True)
+    return {"hosts": [uptime_summary(host, minutes, states)]}
+
+
+def attach_snapshots(events, snapshots):
+    """Events with the ts of the snapshot whose stall they fall in, None without one."""
+    out = []
+    for e in events:
+        hit = next(
+            (s["ts"] for s in snapshots if s["ts"] - EVENT_MATCH_S <= e["ts"] <= s["end_ts"] + EVENT_MATCH_S), None
+        )
+        out.append(dict(e, snapshot=None if hit is None else int(hit)))
+    return out
+
+
+def rollup_doc(top, kills, taken):
+    """Snapshot document built from a rollup bucket, killed processes marked by user and name."""
+    rows = [
+        {
+            "user": r["user"],
+            "pid": r["pid"],
+            "name": r["name"],
+            "rss_mib": r["rss_mib"],
+            "grew_mib": None,
+            "age_s": r["age_s"],
+            "cpu_milli": r["cpu_milli"],
+            "killed": False,
+            "absent": False,
+        }
+        for r in top
+    ]
+    for k in kills:
+        m = KILL_DETAIL.match(k["detail"])
+        name = m["name"] if m else k["detail"]
+        hit = next((r for r in rows if r["user"] == k["user"] and r["name"] == name and not r["killed"]), None)
+        if hit:
+            hit["killed"] = True
+            continue
+        rss = round(float(m["size"]) * (MIB_PER_GB if m["unit"] == "GB" else 1)) if m else 0
+        rows.append(
+            {
+                "user": k["user"],
+                "pid": None,
+                "name": name,
+                "rss_mib": rss,
+                "grew_mib": None,
+                "age_s": None,
+                "cpu_milli": None,
+                "killed": True,
+                "absent": True,
+            }
+        )
+    rows.sort(key=lambda r: -r["rss_mib"])
+    return {"source": "rollup", "taken": taken, "users": [], "commands": [], "not_listed": None, "processes": rows}
+
+
+def get_admin_event(app, ident, query, body, ts):
+    when = int(ts)
+    if when > SERVER_MAX_EPOCH:
+        raise ApiError(404, f"no event at {ts}")
+    saved = app.db_query("SELECT doc FROM stall_snapshots WHERE ts = %s", (utc(when),))
+    if saved:
+        return 200, json.loads(saved[0]["doc"])
+    kills = app.db_query(
+        "SELECT `user`, detail FROM server_events WHERE kind = 'oom_kill' AND ts BETWEEN %s AND %s",
+        (utc(when - EVENT_MATCH_S), utc(when + EVENT_MATCH_S)),
+    )
+    top = app.db_query(
+        "SELECT ts, `user`, pid, name, rss_mib, age_s, cpu_milli FROM top_processes WHERE ts = "
+        "(SELECT MAX(ts) FROM top_processes WHERE ts <= %s) ORDER BY rss_mib DESC",
+        (utc(when - ROLLUP_BACK_S),),
+    )
+    if not kills and not top:
+        raise ApiError(404, f"no snapshot or rollup for the event at {ts}")
+    return 200, rollup_doc(top, kills, top[0]["ts"] if top else None)
+
+
+def disk_summary(rows):
+    """Per-user totals of one disk_usage reading, largest first, with use per filesystem and the one quota over all."""
+    users, limited = {}, []
+    for r in rows:
+        u = users.setdefault(
+            r["user"], {"user": r["user"], "total_mib": 0, "own_mib": 0, "container_mib": 0, "fs": {}, "quota": None}
+        )
+        u["total_mib"] += r["own_mib"] + r["container_mib"]
+        u["own_mib"] += r["own_mib"]
+        u["container_mib"] += r["container_mib"]
+        u["fs"][r["fs"]] = r["own_mib"] + r["container_mib"]
+        if r["soft_mib"]:
+            limited.append(r)
+    for r in limited:
+        u = users[r["user"]]
+        soft = r["soft_mib"] + u["own_mib"] - r["own_mib"]
+        if u["quota"] is None or soft < u["quota"]["soft_mib"]:
+            u["quota"] = {"used_mib": u["own_mib"], "soft_mib": soft}
+    return sorted(users.values(), key=lambda u: (-u["total_mib"], u["user"]))
+
+
+def get_admin_usage(app, ident, query, body):
+    now = time.time()
+    span = query_duration(query, "since", "24h", SERVER_SINCE_MAX_S)
+    since = int(now - span)
+    bucket_s = series_bucket_s(span)
+    user = query.get("user")
+    where, wargs = "ts >= %s", [utc(since)]
+    if user:
+        where += " AND `user` = %s"
+        wargs.append(user)
+    try:
+        top_from = utc(float(query["ts"])) if query.get("ts") else None
+    except (ValueError, OverflowError, OSError):
+        raise ApiError(400, "ts is a time in epoch seconds") from None
+    users = app.db_query(
+        "SELECT `user`, MAX(anon_max_mib) AS anon_peak_mib, CAST(ROUND(AVG(anon_avg_mib)) AS SIGNED) AS anon_avg_mib, "
+        "MAX(swap_max_mib) AS swap_peak_mib, CAST(ROUND(AVG(swap_avg_mib)) AS SIGNED) AS swap_avg_mib, "
+        "MAX(cpu_max_milli) AS cpu_peak_milli, CAST(ROUND(AVG(cpu_avg_milli)) AS SIGNED) AS cpu_avg_milli "
+        f"FROM user_usage WHERE {where} GROUP BY `user` ORDER BY anon_peak_mib DESC, `user`",
+        wargs,
+    )
+    rows = app.db_query(
+        f"SELECT {BUCKET_SQL} AS b, `user`, CAST(ROUND(AVG(anon_avg_mib)) AS SIGNED) AS anon_avg_mib, "
+        "MAX(anon_max_mib) AS anon_max_mib, CAST(ROUND(AVG(swap_avg_mib)) AS SIGNED) AS swap_avg_mib, "
+        "MAX(swap_max_mib) AS swap_max_mib, CAST(ROUND(AVG(cpu_avg_milli)) AS SIGNED) AS cpu_avg_milli, "
+        f"MAX(cpu_max_milli) AS cpu_max_milli FROM user_usage WHERE {where} GROUP BY b, `user` "
+        f"ORDER BY b, `user` LIMIT {USAGE_MAX}",
+        (utc(since), bucket_s, *wargs),
+    )
+    pick = "SELECT MIN(ts) FROM top_processes WHERE ts >= %s" if top_from else "SELECT MAX(ts) FROM top_processes"
+    top = app.db_query(
+        "SELECT ts, `user`, place, pid, name, rss_mib, age_s, cpu_milli FROM top_processes "
+        f"WHERE ts = ({pick})" + (" AND `user` = %s" if user else "") + " ORDER BY `user`, place",
+        [*([top_from] if top_from else []), *([user] if user else [])],
+    )
+    events = app.db_query(
+        f"SELECT ts, kind, `user`, detail FROM server_events WHERE ts >= %s ORDER BY ts DESC LIMIT {EVENTS_MAX}",
+        (utc(since),),
+    )
+    snapshots = app.db_query("SELECT ts, end_ts FROM stall_snapshots WHERE end_ts >= %s", (utc(since),))
+    limits = app.db_query("SELECT mem_total_mib, cpu_total_milli FROM host_samples ORDER BY ts DESC LIMIT 1")
+    disk = app.db_query(
+        "SELECT ts, `user`, fs, own_mib, container_mib, soft_mib FROM disk_usage "
+        "WHERE ts = (SELECT MAX(ts) FROM disk_usage)" + (" AND `user` = %s" if user else ""),
+        [user] if user else [],
+    )
+    disk_series = app.db_query(
+        f"SELECT {BUCKET_SQL} AS b, `user`, CAST(ROUND(AVG(mib)) AS SIGNED) AS disk_avg_mib, "
+        "CAST(MAX(mib) AS SIGNED) AS disk_max_mib FROM (SELECT ts, `user`, SUM(own_mib + container_mib) AS mib "
+        f"FROM disk_usage WHERE {where} GROUP BY ts, `user`) d GROUP BY b, `user` ORDER BY b, `user` LIMIT {USAGE_MAX}",
+        (utc(since), bucket_s, *wargs),
+    )
+    return 200, {
+        "users": users,
+        "series": bucket_rows(rows, since, bucket_s),
+        "top": top,
+        "events": attach_snapshots(events, snapshots),
+        "host": limits[0] if limits else {},
+        "disk": {
+            "ts": disk[0]["ts"] if disk else None,
+            "users": disk_summary(disk),
+            "series": bucket_rows(disk_series, since, bucket_s),
+        },
+    }
+
+
+def need_flag(body, key):
+    value = body.get(key, False)
+    if not isinstance(value, bool):
+        raise ApiError(400, f'"{key}" must be true or false')
+    return value
+
+
+def need_window_start(body, now):
+    when = body["from"]
+    if not isinstance(when, str):
+        raise ApiError(400, f'"from" must be a string, use {WHEN_FORMS}')
+    try:
+        start = parse_when(when, now)
+    except ValueError as e:
+        raise ApiError(400, f'"from": {e}') from None
+    if start < now - 60:
+        raise ApiError(400, '"from" is in the past')
+    if start > now + FROM_MAX_S:
+        raise ApiError(400, f'"from" is at most {FROM_MAX_S // 86400} days ahead')
+    return int(start)
+
+
+def need_window_length(body):
+    if not isinstance(body["for"], str):
+        raise ApiError(400, f'"for" must be a duration like {DURATION_FORMS}')
+    try:
+        dur = parse_duration(body["for"])
+    except ValueError as e:
+        raise ApiError(400, f'"for": {e}') from None
+    if dur <= 0:
+        raise ApiError(400, '"for" must be more than 0')
+    if dur > MAINT_MAX_S:
+        raise ApiError(400, f'"for" is at most {format_duration(MAINT_MAX_S)}')
+    return dur
+
+
+def window_request(body, now, current, cli="dibs"):
+    """(start, end, reason) a create body or a change of current asks for."""
+    if current is None:
+        if body.get("from") is None:
+            raise ApiError(400, f'"from" is required, use {WHEN_FORMS}')
+        if body.get("for") is None:
+            raise ApiError(400, f'"for" is required, a duration like {DURATION_FORMS}')
+        start = need_window_start(body, now)
+        return (
+            start,
+            start + need_window_length(body),
+            need_text(body, "reason", True, '"reason" is required, every user is mailed it'),
+        )
+    if all(body.get(k) is None for k in ("from", "for", "reason")):
+        raise ApiError(400, 'give "from", "for", "reason" or several, e.g. {"for": "4h"}')
+    active = window_state(current, now) == "active"
+    if body.get("from") is not None:
+        if active:
+            raise ApiError(
+                409,
+                f'maintenance {current["id"]} has started, only its "for" and "reason" can '
+                "change, end it and schedule a new one to move it",
+            )
+        start = need_window_start(body, now)
+    else:
+        start = current["start"]
+    if body.get("for") is not None:
+        end = start + need_window_length(body)
+    else:
+        end = current["end"] if active else start + current["end"] - current["start"]
+    if active and end <= now:
+        raise ApiError(
+            409,
+            f"maintenance {current['id']} would end {format_time(end)}, in the past, "
+            f"end it instead: {cli} maint end {current['id']}",
+        )
+    return start, end, need_text(body, "reason", False) or current["reason"]
+
+
+def find_window(store, window_id):
+    for w in store["windows"]:
+        if w["id"] == window_id:
+            return w
+    raise ApiError(404, f"no maintenance window {window_id}, GET /api/v1/maintenance lists them")
+
+
+def resolve_conflict(app, ident, w, c):
+    """Deny, cancel or trim one claim or booking for window w, mailing its owner."""
+    job_id, kind, label = c["id"], c["kind"], window_label(w)
+    if c["action"] == "deny":
+        post_deny(app, ident, {}, {"reason": label[:TEXT_MAX], "expect": "pending"}, job_id)
+        return
+    if c["action"] == "cancel" and kind == "booking" and c["state"] == "approved":
+        post_deny(app, ident, {}, {"reason": label[:TEXT_MAX], "expect": "approved"}, job_id)
+        return
+    with app.lock:
+        row = check_job(app.job(job_id), job_id, kind, c["user"])
+        start = row["start"] if row["start"] is not None else c["start"]
+        if start is None:
+            start = time.time()
+        minutes = trim_minutes(w["start"], start) if c["action"] == "trim" else 0
+        if minutes >= 1:
+            app.slurm(["scontrol", "update", f"JobId={job_id}", f"TimeLimit={minutes}"])
+        else:
+            app.slurm(["scancel", str(job_id)])
+    if minutes >= 1:
+        app.record_change(job_id, {"end": start + minutes * 60})
+        app.mail(
+            c["user"],
+            f"GPU {kind} {job_id} cut short for maintenance",
+            f"Your {kind} {job_id} of {app.describe(c)} on {app.host} now ends at "
+            f"{format_time(start + minutes * 60)}: {label}",
+        )
+    else:
+        app.record_state(job_id, cancelled_state(row))
+        app.mail(
+            c["user"],
+            f"GPU {kind} {job_id} cancelled for maintenance",
+            f"Your {kind} {job_id} of {app.describe(c)} on {app.host} was cancelled: {label}",
+        )
+    log.info("%s %s %s %s of %s for maintenance %s", ident["user"], c["action"], kind, job_id, c["user"], w["id"])
+
+
+def resolve_conflicts(app, ident, w, conflicts):
+    """(resolved conflicts, failures) after applying every conflict's action, none aborting the rest."""
+    resolved, failed = [], []
+    for c in conflicts:
+        try:
+            resolve_conflict(app, ident, w, c)
+            resolved.append(c)
+        except ApiError as e:
+            failed.append({"id": c["id"], "kind": c["kind"], "user": c["user"], "error": str(e)})
+        except Exception as e:
+            log.exception("resolving %s %s for maintenance %s", c["kind"], c["id"], w["id"])
+            failed.append({"id": c["id"], "kind": c["kind"], "user": c["user"], "error": f"{app.host} failed: {e}"})
+    return resolved, failed
+
+
+def plan_window(store, items, ident, body, window_id, now, cli="dibs"):
+    """(current window or None, proposed window, conflicts) of a create body or a change of window_id."""
+    current = None
+    if window_id is not None:
+        current = find_window(store, window_id)
+        state = window_state(current, now)
+        if state not in ("scheduled", "active"):
+            raise ApiError(409, f"maintenance {window_id} is {state}, only scheduled or active windows can change")
+    start, end, reason = window_request(body, now, current, cli)
+    proposed = dict(
+        current or {"id": None, "actor": ident["user"], "created": int(now), "cancelled": False, "ended_by": None},
+        start=start,
+        end=end,
+        reason=reason,
+    )
+    clash = overlapping_window(store["windows"], start, end, now, skip=window_id)
+    if clash:
+        raise ApiError(
+            409, f"maintenance {window_span(proposed)} overlaps {window_label(clash)}, change or cancel that one first"
+        )
+    return current, proposed, classify_conflicts(items, start, end, now)
+
+
+def apply_window(app, ident, body, window_id):
+    """(status, response, notice text or None) of scheduling a window, or changing window_id."""
+    plan, force = need_flag(body, "plan"), need_flag(body, "cancel_overlapping")
+    if not app.cfg["maintenance_store"]:
+        raise ApiError(409, 'maintenance windows are off ("maintenance_store" is empty in the dashboard config)')
+    now = time.time()
+    current, proposed, conflicts = plan_window(
+        app.maintenance_store(), app.items(), ident, body, window_id, now, app.cfg["cli_name"]
+    )
+    start, end, reason = proposed["start"], proposed["end"], proposed["reason"]
+    preview = window_doc(proposed, now)
+    if current is None:
+        preview["state"] = "scheduled"
+    if plan:
+        return 200, {"window": preview, "conflicts": conflicts}, None
+    if conflicts and not force:
+        raise ApiError(409, conflict_refusal(proposed, conflicts, app.cfg["cli_name"]))
+    if current is not None and (start, end, reason) == (current["start"], current["end"], current["reason"]):
+        return 200, {"window": preview, "conflicts": []}, None
+    with app.lock:
+        store = app.maintenance_store()
+        if window_id is None:
+            w = proposed
+            w["id"] = store["next_id"]
+            store["next_id"] += 1
+            store["windows"].append(w)
+        else:
+            w = find_window(store, window_id)
+            if window_state(w, now) not in ("scheduled", "active"):
+                raise ApiError(409, f"maintenance {window_id} changed meanwhile, reload and review it again")
+            w.update(start=start, end=end, reason=reason)
+        clash = overlapping_window(store["windows"], start, end, now, skip=w["id"])
+        if clash:
+            raise ApiError(
+                409, f"maintenance {window_span(w)} overlaps {window_label(clash)}, change or cancel that one first"
+            )
+        app.save_maintenance(store, now)
+        w = dict(w)
+    resolved, failed = resolve_conflicts(app, ident, w, conflicts)
+    verb = "scheduled" if current is None else "changed"
+    if current is None or window_state(current, now) == "scheduled":
+        app.mail_users(*window_mail(app.host, w, verb, ident["user"], app.cfg["dashboard_url"], current))
+    log.info("%s %s maintenance %s %s", ident["user"], verb, w["id"], window_span(w))
+    out = {"window": window_doc(w, now), "conflicts": resolved}
+    if failed:
+        out["failed"] = failed
+    return (201 if current is None else 200), out, window_notice(w, verb, ident["user"], resolved, failed)
+
+
+def end_window(app, ident, window_id, expect):
+    """(window doc, notice text) of cancelling a scheduled window or ending an active one now."""
+    if expect not in (None, "scheduled", "active"):
+        raise ApiError(400, '"expect" must be "scheduled" or "active"')
+    now = time.time()
+    with app.lock:
+        store = app.maintenance_store()
+        w = find_window(store, window_id)
+        state = window_state(w, now)
+        if state not in ("scheduled", "active"):
+            raise ApiError(
+                409, f"maintenance {window_id} is {state}, only scheduled or active windows can be cancelled or ended"
+            )
+        if expect is not None and expect != state:
+            raise ApiError(409, f"maintenance {window_id} is {state}, not {expect}, reload and review it again")
+        if state == "scheduled":
+            w["cancelled"] = True
+        else:
+            w["end"] = int(now)
+        w["ended_by"] = ident["user"]
+        app.save_maintenance(store, now)
+        w = dict(w)
+    verb = "cancelled" if state == "scheduled" else "ended"
+    if state == "scheduled":
+        app.mail_users(*window_mail(app.host, w, verb, ident["user"], app.cfg["dashboard_url"]))
+    log.info("%s %s maintenance %s", ident["user"], verb, window_id)
+    return window_doc(w, now), window_notice(w, verb, ident["user"], [], [])
+
+
+def get_maintenance(app, ident, query, body):
+    return 200, {"windows": app.maintenance_docs(time.time())}
+
+
+def post_maintenance(app, ident, query, body):
+    status, out, text = apply_window(app, ident, body, None)
+    if text:
+        app.notify(text)
+    return status, out
+
+
+def post_maintenance_change(app, ident, query, body, window_id):
+    status, out, text = apply_window(app, ident, body, int(window_id))
+    if text:
+        app.notify(text)
+    return status, out
+
+
+def delete_maintenance(app, ident, query, body, window_id):
+    doc, text = end_window(app, ident, int(window_id), query.get("expect"))
+    app.notify(text)
+    return 200, {"window": doc}
+
+
+ROUTES = [
+    ("GET", "/", get_page, "any"),
+    ("GET", "/api/v1/me", get_me, "any"),
+    ("GET", "/api/v1/state", get_state, "known"),
+    ("GET", "/api/v1/bookings", get_bookings, "known"),
+    ("POST", "/api/v1/claims", post_claim, "known"),
+    ("POST", "/api/v1/bookings", post_booking, "known"),
+    ("POST", "/api/v1/registrations", post_registration, "known"),
+    ("POST", "/api/v1/claims/<id>", post_claim_change, "known"),
+    ("POST", "/api/v1/bookings/<id>", post_booking_change, "known"),
+    ("DELETE", "/api/v1/claims/<id>", delete_claim, "known"),
+    ("DELETE", "/api/v1/bookings/<id>", delete_booking, "known"),
+    ("GET", "/api/v1/history", get_history, "known"),
+    ("GET", "/api/v1/history/<id>/series", get_series, "known"),
+    ("GET", "/api/v1/usage", get_usage, "known"),
+    ("GET", "/api/v1/server", get_server, "known"),
+    ("GET", "/api/v1/uptime", get_uptime, "known"),
+    ("GET", "/api/v1/maintenance", get_maintenance, "known"),
+    ("GET", "/api/v1/admin/pending", get_pending, "admin"),
+    ("POST", "/api/v1/admin/bookings/<id>/approve", post_approve, "admin"),
+    ("POST", "/api/v1/admin/bookings/<id>/deny", post_deny, "admin"),
+    ("GET", "/api/v1/admin/decisions", get_decisions, "admin"),
+    ("GET", "/api/v1/admin/usage", get_admin_usage, "admin"),
+    ("GET", "/api/v1/admin/events/<id>", get_admin_event, "admin"),
+    ("POST", "/api/v1/admin/maintenance", post_maintenance, "admin"),
+    ("POST", "/api/v1/admin/maintenance/<id>", post_maintenance_change, "admin"),
+    ("DELETE", "/api/v1/admin/maintenance/<id>", delete_maintenance, "admin"),
+]
+ROUTE_RES = [
+    (m, re.compile("^" + re.escape(p).replace("<id>", r"(\d+)") + "$"), fn, access) for m, p, fn, access in ROUTES
+]
+ENDPOINTS = ", ".join(f"{m} {p}" for m, p, _, _ in ROUTES)
+
+
+def route(app, ident, method, path, query, body):
+    for m, rx, fn, access in ROUTE_RES:
+        match = rx.match(path)
+        if not match or m != method:
+            continue
+        if access != "any" and not ident["known"]:
+            groups = ", ".join(app.cfg["groups"]["users"] + app.cfg["groups"]["admins"])
+            raise ApiError(
+                403,
+                f"{ident['user']} is not a user of this box (not in {groups}, "
+                "and tags count only when listed in admin_tags)",
+            )
+        if access == "admin" and not ident["admin"]:
+            raise ApiError(
+                403,
+                "admins only: members of "
+                + ", ".join(app.cfg["groups"]["admins"])
+                + ", admin_users or admin_tags in the dashboard config",
+            )
+        return fn(app, ident, query, body, *match.groups())
+    raise ApiError(404, f"no endpoint {method} {path}, there are: {ENDPOINTS}")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "dibs-dashboard"
+    timeout = 15
+
+    def setup(self):
+        self.timeout = self.server.app.cfg["request_timeout_s"]
+        super().setup()
+        self.deadline = threading.Timer(self.timeout, self.cut)
+        self.deadline.daemon = True
+        self.deadline.start()
+
+    def cut(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def finish(self):
+        self.deadline.cancel()
+        super().finish()
+
+    def address_string(self):
+        return self.client_address[0] if isinstance(self.client_address, tuple) else "unix"
+
+    def log_message(self, format, *args):
+        log.debug("%s %s", self.address_string(), format % args)
+
+    def end_headers(self):
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        super().end_headers()
+
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def do_POST(self):
+        self.dispatch("POST")
+
+    def do_DELETE(self):
+        self.dispatch("DELETE")
+
+    def check_headers(self, app, method):
+        if self.connection.family != socket.AF_UNIX:
+            allowed = app.allowed_hosts()
+            host = self.headers.get("Host")
+            if not host_allowed(host, allowed):
+                raise ApiError(403, f"Host {host!r} is not this server, use one of: " + ", ".join(sorted(allowed)))
+            origin = self.headers.get("Origin")
+            if origin is not None and not origin_allowed(origin, allowed):
+                raise ApiError(403, f"Origin {origin!r} is not this server, cross-site requests are refused")
+        if method == "POST":
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                raise ApiError(415, "POST bodies must be sent as Content-Type: application/json")
+
+    def read_body(self):
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            raise ApiError(400, "bad Content-Length") from None
+        if size < 0 or size > BODY_MAX:
+            raise ApiError(400, f"Content-Length must be from 0 to {BODY_MAX}")
+        if not size:
+            return {}
+        try:
+            body = json.loads(self.rfile.read(size))
+        except OSError:
+            raise ApiError(400, "the body did not arrive in time") from None
+        except (ValueError, RecursionError):
+            raise ApiError(400, "the body must be a JSON object") from None
+        if not isinstance(body, dict):
+            raise ApiError(400, "the body must be a JSON object")
+        return body
+
+    def dispatch(self, method):
+        app = self.server.app
+        who = self.address_string()
+        path = CONTROL.sub("?", self.path)
+        try:
+            self.check_headers(app, method)
+            ident = app.identify(self)
+            who = ident["user"]
+            url = urlsplit(self.path)
+            query = {k: v[0] for k, v in parse_qs(url.query).items()}
+            body = self.read_body() if method == "POST" else {}
+            self.deadline.cancel()
+            status, out = route(app, ident, method, url.path.rstrip("/") or "/", query, body)
+        except ApiError as e:
+            status, out = e.status, {"error": str(e)}
+        except Exception:
+            log.exception("%s %s %s", who, method, path)
+            status, out = 500, {"error": "internal error, see the dashboard service log"}
+        if method != "GET" or status >= 400:
+            log.info("%s %s %s %s", who, method, path, status)
+        if isinstance(out, bytes):
+            self.reply(status, out, "text/html; charset=utf-8")
+        else:
+            self.reply(status, json.dumps(out).encode(), "application/json")
+
+    def reply(self, status, data, ctype):
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+class Bounded:
+    """Caps requests in flight per peer and across both servers, answering 503 to the excess."""
+
+    def process_request(self, request, client_address):
+        key = peer_key(request, client_address)
+        if not self.app.take_slot(key):
+            refuse(request)
+            self.shutdown_request(request)
+            return
+        try:
+            threading.Thread(target=self.serve_one, args=(request, client_address, key), daemon=True).start()
+        except BaseException:
+            self.app.give_slot(key)
+            self.shutdown_request(request)
+            raise
+
+    def serve_one(self, request, client_address, key):
+        try:
+            self.finish_request(request, client_address)
+        except OSError as e:
+            log.debug("%s: connection dropped: %s", client_address or "unix", e)
+        except Exception:
+            self.handle_error(request, client_address)
+        finally:
+            self.shutdown_request(request)
+            self.app.give_slot(key)
+
+
+def peer_key(conn, client_address):
+    """The uid behind a unix or loopback peer, else its address."""
+    try:
+        if conn.family == socket.AF_UNIX:
+            creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+            return ("uid", struct.unpack("3i", creds)[1])
+        ip = plain_ip(ipaddress.ip_address(client_address[0]))
+        if ip.is_loopback:
+            uid = loopback_peer_uid(read_tcp_tables(), client_address[:2], conn.getsockname()[:2])
+            if uid is not None:
+                return ("uid", uid)
+        return ("ip", str(ip))
+    except (OSError, ValueError):
+        return ("unknown", None)
+
+
+def refuse(conn):
+    body = b'{"error": "too many requests in flight, try again in a few seconds"}'
+    try:
+        conn.settimeout(1)
+        conn.sendall(
+            b"HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\n"
+            b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+        )
+    except OSError:
+        pass
+
+
+class UnixHTTPServer(Bounded, socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+class TcpHTTPServer(Bounded, ThreadingHTTPServer):
+    daemon_threads = True
+
+
+def systemd_listener():
+    """The TCP socket systemd passed in, None when started without one."""
+    if os.environ.get("LISTEN_PID") != str(os.getpid()) or os.environ.get("LISTEN_FDS") != "1":
+        return None
+    return socket.socket(fileno=3)
+
+
+def make_servers(cfg, listener=None):
+    """The unix socket and TCP servers for cfg, each serving in its own thread."""
+    app = App(cfg)
+    servers = []
+    if cfg["socket"]:
+        try:
+            os.unlink(cfg["socket"])
+        except FileNotFoundError:
+            pass
+        servers.append(UnixHTTPServer(cfg["socket"], Handler))
+        os.chmod(cfg["socket"], 0o666)
+    if listener is not None:
+        tcp = TcpHTTPServer(listener.getsockname()[:2], Handler, bind_and_activate=False)
+        tcp.socket.close()
+        tcp.socket = listener
+        tcp.server_address = listener.getsockname()
+        servers.append(tcp)
+    elif cfg["port"] is not None:
+        servers.append(TcpHTTPServer((cfg["listen"], cfg["port"]), Handler))
+    for s in servers:
+        s.app = app
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+    return app, servers
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="GPU reservation API and dashboard server.")
+    ap.add_argument("--config", default="/etc/dibs/dashboard.json")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    cfg = load_config(args.config)
+    app, servers = make_servers(cfg, systemd_listener())
+    log.info("serving on %s", ", ".join(str(s.server_address) for s in servers))
+    while True:
+        try:
+            app.tick(time.time())
+        except Exception:
+            log.exception("background loop")
+        time.sleep(cfg["loop_s"])
+
+
+if __name__ == "__main__":
+    main()

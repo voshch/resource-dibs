@@ -1,0 +1,4 @@
+{
+  "socket": "/run/dibs/api.sock",
+  "port": 8470
+}

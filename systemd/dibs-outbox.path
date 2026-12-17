@@ -1,0 +1,7 @@
+[Unit]
+Description=Watch the dibs outbox
+[Path]
+DirectoryNotEmpty=/var/spool/dibs/outbox
+MakeDirectory=yes
+[Install]
+WantedBy=paths.target

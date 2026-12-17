@@ -1,0 +1,2133 @@
+#!/usr/bin/env python3
+"""
+dibs-watchdog - share GPU memory between bookings, claims and unreserved use.
+
+Each card is its own pool. Every poll maps each GPU process to its owner and
+Slurm job and splits each user's memory on a card into booking, claim and
+unreserved layers. Running bookings are
+guaranteed, claims share the rest of the pool max-min fair over each user's
+bookings plus claims, and the unreserved remainder the same way over bookings
+plus unreserved use. Only under pressure are the largest processes of users
+above their share stopped (SIGTERM, then SIGKILL after a grace). The live
+picture goes to state.json, usage to MariaDB.
+"""
+
+import argparse
+import copy
+import glob
+import json
+import logging
+import math
+import os
+import pwd
+import queue
+import re
+import signal
+import socket
+import stat
+import subprocess
+import sys
+import threading
+import time
+import xml.etree.ElementTree as ET
+from collections import namedtuple
+
+log = logging.getLogger("dibs-watchdog")
+JOB_RE = re.compile(r"^0::/system\.slice/[^/\n]*slurmstepd\.scope/job_([0-9]+)(?:/|$)", re.M)
+NOT_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+GUARANTEES_MAX_BYTES = 1 << 20
+CLK_TCK = os.sysconf("SC_CLK_TCK")
+SLICE_RE = re.compile(r"/user-(\d+)\.slice/")
+SHARD_RE = re.compile(r"gres/shard:(?:c([0-9]+):)?([0-9]+)")
+CLAIM_RE = re.compile(r"gpu:([0-9]+)(?:@([0-9]+))?")
+MIB_RE = re.compile(r"\s*(\d+)\s*MiB\s*$")
+MIB = 1024
+FIRST_UID = 1000
+SYSTEM_UID = 60000
+WHERE_RANK = {"outside": 0, "claim": 2, "booking": 3}
+NOTIFY_TIMEOUT = 120
+DB_SOCKET = "/run/mysqld/mysqld.sock"
+MAX_QUEUED = 5000
+MAIL_EVERY_S = 1800
+EXPIRE_EXTRA_S = 60
+STALE_S = 20
+CLOCK_JUMP_S = 5
+MAX_FAILURES = 30
+PERSIST_VERSION = 3
+SLASH_BUCKET_S = 300
+SLASH_WINDOW_S = 7200
+SLASH_EVERY_S = 3600
+SLASH_KEEP = 0.8
+SLASH_FLOOR_MIB = 4 * MIB
+SLASH_IDLE_MAX = 0.95
+
+Proc = namedtuple(
+    "Proc", "pid mib sm owner job where name kind start uid", defaults=(0, None, None, "outside", "", "C", None, None)
+)
+Claim = namedtuple("Claim", "id user request_mib end card", defaults=(None, None))
+Booking = namedtuple("Booking", "id user shards start end card", defaults=(None, None))
+Gpu = namedtuple("Gpu", "index minor uuid name total used procs complete")
+Card = namedtuple("Card", "device minor pool_mib")
+Config = namedtuple(
+    "Config",
+    "pool_mib shard_mib active_window_s claim_wait_s booking_warn_s kill_grace_s room_mib host",
+    defaults=(88 * MIB, MIB, 600, 300, 900, 15, 2048, "localhost"),
+)
+Decision = namedtuple(
+    "Decision",
+    "grants users unreserved_mib system_mib fair_mib pressure victims term kill "
+    "claim_states booking_states warnings notices mem presence state_json hold claims bookings slash",
+)
+
+
+def new_mem():
+    """Policy state carried from poll to poll, JSON-native."""
+    return {
+        "victims": {},
+        "pending": [],
+        "claims": {},
+        "bookings": {},
+        "warned": [],
+        "ending": [],
+        "mailed": {},
+        "held": None,
+    }
+
+
+def claim_key(c):
+    return f"{c.id}:{c.request_mib}"
+
+
+def layers(used, booked, granted):
+    """(booking, claim, unreserved) parts of one user's MiB."""
+    bpart = min(used, booked)
+    cpart = min(used - bpart, granted)
+    return bpart, cpart, used - bpart - cpart
+
+
+def share_level(rows, capacity):
+    """Highest total MiB that topping up every (held, request) to it fits in capacity."""
+    lo, hi = 0, max((h + r for h, r in rows), default=0)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if sum(min(r, max(0, mid - h)) for h, r in rows) <= capacity:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def fair_grants(requests, capacity, held=None):
+    """Grants out of capacity over [(id, request_mib)], max-min fair over held plus granted MiB."""
+    held = held or {}
+    cap = max(0, capacity)
+    level = share_level([(held.get(i, 0), r) for i, r in requests], cap)
+    grants = {i: min(r, max(0, level - held.get(i, 0))) for i, r in requests}
+    extra = cap - sum(grants.values())
+    for i, r in sorted(requests, key=lambda r: (r[1], r[0])):
+        if extra > 0 and grants[i] < r and held.get(i, 0) <= level:
+            grants[i] += 1
+            extra -= 1
+    return grants
+
+
+def claim_grants(claims, capacity, booked):
+    """Grants max-min fair over each user's booked plus claimed MiB, a user's grant split max-min over their claims."""
+    by_user = {}
+    for c in claims:
+        by_user.setdefault(c.user, []).append(c)
+    shares = fair_grants([(u, sum(c.request_mib for c in cs)) for u, cs in by_user.items()], capacity, booked)
+    grants = {}
+    for u, cs in by_user.items():
+        grants.update(fair_grants([(c.id, c.request_mib) for c in cs], shares[u]))
+    return grants
+
+
+def kill_rank(p):
+    if p.where == "outside" and p.kind == "G":
+        return 1
+    return WHERE_RANK.get(p.where, 0)
+
+
+def kill_order(rows):
+    """Outside compute, then outside graphics, then claim jobs, then booking jobs, largest first in each."""
+    return sorted(rows, key=lambda p: (kill_rank(p), -p.mib, p.pid))
+
+
+def layer_sm(procs, booked, granted):
+    """(booking, claim, unreserved) SM of one user, each process's SM split over the layers its MiB fills."""
+    room, sm, i = [booked, granted, float("inf")], [0.0, 0.0, 0.0], 0
+    for p in reversed(kill_order(procs)):
+        while room[i] <= 0:
+            i += 1
+        if not p.mib:
+            sm[i] += p.sm
+            continue
+        left = p.mib
+        while left > 0:
+            while room[i] <= 0:
+                i += 1
+            take = min(left, room[i])
+            sm[i] += p.sm * take / p.mib
+            room[i] -= take
+            left -= take
+    return tuple(sm)
+
+
+def plan_kills(rows, booked, granted, upart, unreserved, fairs, room, jobs):
+    """{user: [Proc]} to stop so unreserved parts fit unreserved - room, never in a job within its grant."""
+    excess = sum(upart.values()) - (unreserved - room)
+    used = {u: sum(p.mib for p in ps) for u, ps in rows.items()}
+    job_used = {}
+    for ps in rows.values():
+        for p in ps:
+            if p.job in jobs:
+                job_used[p.job] = job_used.get(p.job, 0) + p.mib
+    upart = dict(upart)
+    queues = {
+        u: kill_order(p for p in rows[u] if p.mib > 0 and p.start is not None)
+        for u in rows
+        if upart.get(u, 0) > fairs[u]
+    }
+    order = []
+    while excess > 0:
+        over = [(upart[u] - fairs[u], u) for u, q in queues.items() if q and upart[u] > fairs[u]]
+        if not over:
+            break
+        u = max(over)[1]
+        p = queues[u].pop(0)
+        if p.job in jobs:
+            if job_used[p.job] <= jobs[p.job]:
+                continue
+            job_used[p.job] -= p.mib
+        used[u] -= p.mib
+        part = layers(used[u], booked.get(u, 0), granted.get(u, 0))[2]
+        excess -= upart[u] - part
+        upart[u] = part
+        order.append((u, p))
+    reached = excess <= 0
+    for u, p in reversed(list(order)):
+        part = layers(used[u] + p.mib, booked.get(u, 0), granted.get(u, 0))[2]
+        delta = part - upart[u]
+        if (reached and excess + delta <= 0) or (not reached and part <= fairs[u]):
+            order.remove((u, p))
+            used[u] += p.mib
+            if p.job in jobs:
+                job_used[p.job] += p.mib
+            upart[u] = part
+            excess += delta
+    plan = {}
+    for u, p in order:
+        plan.setdefault(u, []).append(p)
+    return plan
+
+
+def allocate(total_mib, procs, claims, bookings, presence, cfg, now):
+    """Grants, per-user layers, presence, unreserved pool, fair share and kill plan for one snapshot."""
+    rows, booked, granted = {}, {}, {}
+    for b in bookings:
+        booked[b.user] = booked.get(b.user, 0) + b.shards * cfg.shard_mib
+    booked_total = sum(booked.values())
+    grants = claim_grants(claims, cfg.pool_mib - booked_total, booked)
+    system = sum(p.mib for p in procs if p.owner is None)
+    unreserved = max(0, total_mib - booked_total - sum(grants.values()) - system)
+    for p in procs:
+        if p.owner is not None:
+            rows.setdefault(p.owner, []).append(p)
+    for c in claims:
+        granted[c.user] = granted.get(c.user, 0) + grants[c.id]
+    used = {u: sum(p.mib for p in ps) for u, ps in rows.items()}
+    parts = {u: layers(used[u], booked.get(u, 0), granted.get(u, 0)) for u in rows}
+    presence = dict(presence)
+    for u, part in parts.items():
+        if part[2] > 0:
+            presence[u] = now
+        elif used[u] > 0:
+            presence.pop(u, None)
+    level = share_level([(booked.get(u, 0), unreserved) for u in presence], unreserved) if presence else math.inf
+    fairs = {
+        u: min(unreserved, max(0, level - booked.get(u, 0)))
+        for u in set(rows) | set(booked) | set(granted) | set(presence)
+    }
+    users = {}
+    for u in sorted(fairs):
+        bpart, cpart, upart = parts.get(u, (0, 0, 0))
+        bsm, csm, usm = layer_sm(rows.get(u, []), booked.get(u, 0), granted.get(u, 0))
+        users[u] = {
+            "used": used.get(u, 0),
+            "booked": booked.get(u, 0),
+            "granted": granted.get(u, 0),
+            "bpart": bpart,
+            "cpart": cpart,
+            "upart": upart,
+            "sm": sum(p.sm for p in rows.get(u, [])),
+            "bsm": bsm,
+            "csm": csm,
+            "usm": usm,
+            "fair": fairs[u],
+            "allowance": booked.get(u, 0) + granted.get(u, 0) + fairs[u],
+            "active": u in presence,
+            "last_seen": presence.get(u),
+            "procs": sorted(rows.get(u, []), key=lambda p: (-p.mib, p.pid)),
+        }
+    uparts = {u: v["upart"] for u, v in users.items()}
+    pressure = sum(uparts.values()) > unreserved - cfg.room_mib
+    jobs = {c.id: grants[c.id] for c in claims}
+    jobs.update({b.id: b.shards * cfg.shard_mib for b in bookings})
+    plan = plan_kills(rows, booked, granted, uparts, unreserved, fairs, cfg.room_mib, jobs) if pressure else {}
+    return {
+        "grants": grants,
+        "users": users,
+        "unreserved": unreserved,
+        "system": system,
+        "fair": min(unreserved, level),
+        "pressure": pressure,
+        "plan": plan,
+        "presence": presence,
+    }
+
+
+def booking_demand(procs, bookings, cfg):
+    """{booking id: (its share of the user's MiB up to their requested shards, that memory's SM)}."""
+    by_user = {}
+    for b in bookings:
+        by_user.setdefault(b.user, []).append(b)
+    out = {}
+    for u, bs in by_user.items():
+        rows = [p for p in procs if p.owner == u]
+        req = sum(b.shards for b in bs) * cfg.shard_mib
+        used = min(sum(p.mib for p in rows), req)
+        sm = layer_sm(rows, req, 0)[0]
+        for b in bs:
+            out[b.id] = (used * b.shards * cfg.shard_mib // req, sm)
+    return out
+
+
+def slash_check(b, st, protected, cfg, now):
+    """Warn about or make one 20 % guarantee cut at a booking's hourly check, the notice or None."""
+    window = [x for x in st["buckets"] if x[0] >= now - SLASH_WINDOW_S and x[0] + SLASH_BUCKET_S <= now]
+    g = st["g"]
+    if protected or g <= SLASH_FLOOR_MIB or len(window) * SLASH_BUCKET_S < SLASH_WINDOW_S / 2:
+        st["warned"] = False
+        return None
+    peak = max([x[3] for x in window if x[2] < SLASH_IDLE_MAX * x[1]], default=0)
+    new = max(
+        SLASH_FLOOR_MIB,
+        math.ceil(SLASH_KEEP * g / cfg.shard_mib) * cfg.shard_mib,
+        math.ceil(peak / cfg.shard_mib) * cfg.shard_mib,
+    )
+    if peak > SLASH_KEEP * g or new >= g:
+        st["warned"] = False
+        return None
+    seen = f"used at most {gb(peak)} GB with GPU activity in the last 2 h"
+    tail = (
+        "Memory above the guarantee keeps running, but it can be stopped when others need the GPU. "
+        "Ask for protection when booking a job that ramps up later."
+    )
+    if not st["warned"]:
+        st["warned"] = True
+        msg = (
+            f"Booking {b.id} {seen}, under 80 % of its {gb(g)} GB guarantee. At {clock(st['next'])} "
+            f"the guarantee drops to {gb(new)} GB unless it uses more than {gb(SLASH_KEEP * g)} GB "
+            f"with GPU activity before then. {tail}"
+        )
+    else:
+        st["g"] = new
+        msg = (
+            f"Booking {b.id} {seen}, so its guarantee was cut from {gb(g)} to {gb(new)} GB. "
+            f"At {clock(st['next'])} it drops by another 20 % unless it uses more than "
+            f"{gb(SLASH_KEEP * new)} GB with GPU activity before then. {tail}"
+        )
+    return {"user": b.user, "mail": True, "urgent": True, "booking": b.id, "msg": msg}
+
+
+def slash_poll(slash, bookings, procs, protected, limits, cfg, now):
+    """(slash state of the running bookings, notices) after one poll of guarantee use and user limits."""
+    demand = booking_demand(procs, bookings, cfg)
+    out, notices = {}, []
+    bt = int(now // SLASH_BUCKET_S * SLASH_BUCKET_S)
+    for b in bookings:
+        k = str(b.id)
+        req = b.shards * cfg.shard_mib
+        st = (
+            copy.deepcopy(slash[k])
+            if k in slash
+            else {
+                "req": req,
+                "g": req,
+                "next": (now if b.start is None else b.start) + SLASH_WINDOW_S,
+                "warned": False,
+                "buckets": [],
+            }
+        )
+        if b.id in limits:
+            st["g"] = min(st["g"], limits[b.id])
+        mib, sm = demand[b.id]
+        bk = st["buckets"]
+        if bk and bk[-1][0] == bt:
+            bk[-1] = [bt, bk[-1][1] + 1, bk[-1][2] + (sm == 0), max(bk[-1][3], mib)]
+        else:
+            bk.append([bt, 1, int(sm == 0), mib])
+        st["buckets"] = [x for x in bk if x[0] >= now - SLASH_WINDOW_S - SLASH_BUCKET_S]
+        if now >= st["next"]:
+            while st["next"] <= now:
+                st["next"] += SLASH_EVERY_S
+            n = slash_check(b, st, b.id in protected, cfg, now)
+            if n:
+                notices.append(n)
+        out[k] = st
+    return out, notices
+
+
+def card_problem(total_mib, used_mib, complete, cfg):
+    """Why the nvidia-smi numbers cannot be trusted this poll, None when they can."""
+    if total_mib < cfg.pool_mib:
+        return f"card total {total_mib} MiB is below the pool of {cfg.pool_mib} MiB"
+    if used_mib > total_mib:
+        return f"card used {used_mib} MiB is above its total of {total_mib} MiB"
+    if not complete:
+        return "nvidia-smi lists a process without used memory"
+    return None
+
+
+def track_claims(old, claims, grants, now):
+    """Claim timers keyed on (id, request): first sight, last wait event, last grant, active time."""
+    out = {}
+    for c in claims:
+        k = claim_key(c)
+        info = dict(old.get(k) or {"first_seen": now, "event": now, "grant": grants[c.id], "active_at": None})
+        if info["active_at"] is not None and grants[c.id] > info["grant"]:
+            info["event"] = now
+        info["grant"] = grants[c.id]
+        out[k] = info
+    return out
+
+
+def gb(mib):
+    return f"{mib / MIB:.1f}"
+
+
+def clock(t):
+    return time.strftime("%H:%M:%S", time.localtime(t))
+
+
+def proc_list(rows):
+    return ", ".join(f"pid {p.pid}{' ' + p.name if p.name else ''} ({gb(p.mib)} GB)" for p in rows)
+
+
+def victim_deadline(user, claims, mclaims, bookings, mbook, warned, cfg, now):
+    """(deadline, reason) for processes of user planned for the first time now."""
+    recent = []
+    for c in claims:
+        event = mclaims[claim_key(c)]["event"]
+        if now - event < cfg.claim_wait_s + cfg.kill_grace_s:
+            recent.append((event, c.id))
+    if recent:
+        return now + cfg.claim_wait_s, f"claim {max(recent)[1]}"
+    starting = sorted(b.id for b in bookings if str(b.id) not in mbook)
+    if starting:
+        bid = starting[0]
+        return (now if (bid, user) in warned else now + cfg.kill_grace_s), f"booking {bid}"
+    return now, "fair share"
+
+
+def victim_notice(user, v, rows, info, now):
+    head = (
+        f"GPU memory is short ({v['reason']}). You use {gb(info['upart'])} GB outside your "
+        f"reservations, your fair share of that is {gb(info['fair'])} GB."
+    )
+    if v["deadline"] <= now:
+        msg = f"{head} Stopping now: {proc_list(rows)}."
+    else:
+        msg = (
+            f"{head} Free {gb(sum(p.mib for p in rows))} GB by {clock(v['deadline'])} "
+            f"or these get stopped: {proc_list(rows)}."
+        )
+    return {"user": user, "msg": msg, "mail": True}
+
+
+def pending_entries(mem, listed, planned, plan, pressure, enforce, cfg, now):
+    """Pending kills still valid for the same process."""
+    pending = {}
+    for e in mem["pending"]:
+        p = listed.get(e["pid"])
+        if p is None or (p.start, p.uid) != (e["start"], e["uid"]):
+            continue
+        if now - e["since"] > cfg.claim_wait_s + cfg.kill_grace_s + EXPIRE_EXTRA_S:
+            continue
+        if enforce and e["stage"] == "planned" and e["pid"] not in planned:
+            continue
+        if enforce and e["stage"] == "termed" and not pressure and e["user"] not in plan:
+            continue
+        pending[e["pid"]] = dict(e)
+    return pending
+
+
+def decide(
+    card,
+    procs,
+    claims,
+    bookings,
+    upcoming,
+    presence,
+    mem,
+    cfg,
+    now,
+    stale=False,
+    slash=None,
+    protected=frozenset(),
+    limits=None,
+):
+    """One poll of the allocation policy, no I/O."""
+    mem = copy.deepcopy(mem)
+    if mem["held"] is not None:
+        shift_deadlines(mem, now - mem["held"])
+    total_mib, used_mib, complete = card
+    hold = card_problem(total_mib, used_mib, complete, cfg)
+    enforce = hold is None and not stale
+    claims = [c for c in claims if c.end is None or c.end > now]
+    bookings = [b for b in bookings if b.end is None or b.end > now]
+    claim_ids, booking_ids = {c.id for c in claims}, {b.id for b in bookings}
+    procs = [p._replace(where=where_of(p.job, claim_ids, booking_ids)) for p in procs]
+    slash = slash or {}
+    if enforce:
+        slash, slash_notices = slash_poll(slash, bookings, procs, protected, limits or {}, cfg, now)
+    else:
+        slash, slash_notices = {k: v for k, v in slash.items() if int(k) in booking_ids}, []
+    requested = {b.id: b.shards for b in bookings}
+    bookings = [
+        b._replace(shards=slash[str(b.id)]["g"] // cfg.shard_mib) if str(b.id) in slash else b for b in bookings
+    ]
+    presence = {u: t for u, t in presence.items() if now - t <= cfg.active_window_s}
+    a = allocate(total_mib, procs, claims, bookings, presence, cfg, now)
+    users = a["users"]
+    plan = a["plan"] if enforce else {}
+    mclaims = track_claims(mem["claims"], claims, a["grants"], now)
+    mbook = {k: t for k, t in mem["bookings"].items() if int(k) in booking_ids}
+    live = {b.id for b in upcoming} | booking_ids
+    warned = {(bid, u) for bid, u in mem["warned"] if bid in live}
+    ending = {bid for bid in mem["ending"] if bid in live}
+
+    listed = {p.pid: p for p in procs}
+    planned = {p.pid: (u, p) for u, ps in plan.items() for p in ps}
+    pending = pending_entries(mem, listed, planned, plan, a["pressure"], enforce, cfg, now)
+
+    fresh = {}
+    for pid, (u, p) in sorted(planned.items()):
+        if pid in pending:
+            pending[pid]["mib"] = p.mib
+        else:
+            fresh.setdefault(u, []).append(p)
+    victims, notices = {}, []
+    for u, rows in sorted(fresh.items()):
+        deadline, reason = victim_deadline(u, claims, mclaims, bookings, mbook, warned, cfg, now)
+        victims[u] = {"deadline": deadline, "reason": reason}
+        for p in rows:
+            pending[p.pid] = {
+                "user": u,
+                "pid": p.pid,
+                "start": p.start,
+                "uid": p.uid,
+                "mib": p.mib,
+                "since": now,
+                "term_at": deadline,
+                "kill_at": deadline + cfg.kill_grace_s,
+                "reason": reason,
+                "stage": "planned",
+            }
+        notices.append(victim_notice(u, victims[u], rows, users[u], now))
+    notices += slash_notices
+    for pid in sorted(pending):
+        e = pending[pid]
+        if e["user"] not in victims:
+            victims[e["user"]] = mem["victims"].get(e["user"]) or {"deadline": e["term_at"], "reason": e["reason"]}
+    new_pids = {p.pid for rows in fresh.values() for p in rows}
+
+    term, kill, termed = [], [], {}
+    for pid in sorted(pending):
+        e = pending[pid]
+        if e["stage"] == "termed" and now >= e["kill_at"] and hold is None:
+            kill.append(pid)
+        elif e["stage"] == "planned" and now >= e["term_at"] and enforce:
+            term.append(pid)
+            if pid not in new_pids:
+                termed.setdefault(e["user"], []).append(e)
+    for u, es in sorted(termed.items()):
+        notices.append(
+            {
+                "user": u,
+                "mail": False,
+                "msg": f"Stopping {proc_list([listed[e['pid']] for e in es])} now to free GPU memory "
+                f"({es[0]['reason']}). Whatever still runs after "
+                f"{cfg.kill_grace_s} s gets SIGKILL.",
+            }
+        )
+
+    reasons = {v["reason"] for v in victims.values()}
+    waiting = {
+        e["reason"]
+        for e in pending.values()
+        if e["stage"] == "planned" or (e["stage"] == "termed" and now < e["kill_at"])
+    }
+    claim_states = {}
+    for c in claims:
+        info = mclaims[claim_key(c)]
+        r = f"claim {c.id}"
+        if (
+            r in waiting
+            or (r in reasons and now < info["event"] + cfg.claim_wait_s + cfg.kill_grace_s)
+            or (not enforce and info["active_at"] is None)
+        ):
+            info["active_at"] = None
+            claim_states[c.id] = "waiting"
+            continue
+        if info["active_at"] is None:
+            info["active_at"] = now
+        claim_states[c.id] = "active"
+    booking_states = {}
+    for b in bookings:
+        k, r = str(b.id), f"booking {b.id}"
+        if (
+            k not in mbook
+            and enforce
+            and r not in waiting
+            and not (r in reasons and now < (b.start or 0) + cfg.kill_grace_s)
+        ):
+            mbook[k] = now
+        booking_states[b.id] = "active" if k in mbook else "starting"
+
+    warnings = []
+    for b in sorted(upcoming, key=lambda b: (b.start, b.id)):
+        if not enforce or not (b.start - cfg.booking_warn_s <= now < b.start):
+            continue
+        sim = allocate(total_mib, procs, claims, list(bookings) + [b], presence, cfg, now)
+        for u, rows in sorted(sim["plan"].items()):
+            if (b.id, u) in warned:
+                continue
+            warned.add((b.id, u))
+            free = gb(sum(p.mib for p in rows))
+            warnings.append(
+                {
+                    "user": u,
+                    "mail": True,
+                    "booking": b.id,
+                    "msg": f"Booking {b.id} of {b.user} starts at {clock(b.start)} and takes "
+                    f"{gb(b.shards * cfg.shard_mib)} GB. At your current use these get "
+                    f"stopped then: {proc_list(rows)}. Free {free} GB before "
+                    f"{clock(b.start)} to keep them.",
+                }
+            )
+    for b in sorted(bookings, key=lambda b: b.id):
+        if not enforce or b.id in ending or b.end is None or not (b.end - cfg.booking_warn_s <= now < b.end):
+            continue
+        ending.add(b.id)
+        warnings.append(
+            {
+                "user": b.user,
+                "mail": True,
+                "booking": b.id,
+                "msg": f"Booking {b.id} ends at {clock(b.end)}. GPU use beyond your share "
+                f"outside claims may be stopped after.",
+            }
+        )
+
+    mailed = {u: t for u, t in mem["mailed"].items() if now - t < MAIL_EVERY_S}
+    for n in notices + warnings:
+        if not n["mail"]:
+            continue
+        if n["user"] in mailed and not n.get("urgent"):
+            n["mail"] = False
+            continue
+        mailed[n["user"]] = now
+
+    new = {
+        "victims": victims,
+        "pending": [pending[k] for k in sorted(pending)],
+        "claims": mclaims,
+        "bookings": mbook,
+        "warned": [[bid, u] for bid, u in sorted(warned)],
+        "ending": sorted(ending),
+        "mailed": mailed,
+        "held": None if enforce else now,
+    }
+    doc = state_doc(
+        cfg,
+        now,
+        card,
+        a,
+        victims,
+        new,
+        claims,
+        bookings,
+        upcoming,
+        claim_states,
+        stale,
+        hold,
+        requested,
+        slash,
+        protected,
+    )
+    return Decision(
+        a["grants"],
+        users,
+        a["unreserved"],
+        a["system"],
+        a["fair"],
+        a["pressure"],
+        victims,
+        term,
+        kill,
+        claim_states,
+        booking_states,
+        warnings,
+        notices,
+        new,
+        a["presence"],
+        doc,
+        hold,
+        claims,
+        bookings,
+        slash,
+    )
+
+
+def mark_signaled(mem, termed, killed, now, cfg):
+    """Advance pending kills whose signal was actually delivered."""
+    for e in mem["pending"]:
+        if e["pid"] in termed and e["stage"] == "planned":
+            e["stage"] = "termed"
+            e["kill_at"] = now + cfg.kill_grace_s
+        elif e["pid"] in killed and e["stage"] == "termed":
+            e["stage"] = "killed"
+
+
+def shift_deadlines(mem, delta):
+    """Move pending kills, victim deadlines and claim wait events by delta seconds."""
+    for e in mem["pending"]:
+        for k in ("term_at", "kill_at", "since"):
+            e[k] += delta
+    for v in mem["victims"].values():
+        v["deadline"] += delta
+    for info in mem["claims"].values():
+        info["event"] += delta
+
+
+def shift_slash(slash, jump):
+    """Move the slash checks and buckets by a wall clock jump."""
+    for st in slash.values():
+        st["next"] += jump
+        for x in st["buckets"]:
+            x[0] += jump
+
+
+def shift_clock(mem, presence, jump):
+    """Move every stored wall clock time by a wall clock jump."""
+    shift_deadlines(mem, jump)
+    for info in mem["claims"].values():
+        info["first_seen"] += jump
+        if info["active_at"] is not None:
+            info["active_at"] += jump
+    for u in mem["mailed"]:
+        mem["mailed"][u] += jump
+    if mem["held"] is not None:
+        mem["held"] += jump
+    for u in presence:
+        presence[u] += jump
+
+
+def state_doc(
+    cfg, now, card, a, victims, mem, claims, bookings, upcoming, claim_states, stale, hold, requested, slash, protected
+):
+    """The state.json document."""
+    users = {}
+    for u, v in a["users"].items():
+        users[u] = {
+            "used_mib": v["used"],
+            "booking_mib": v["bpart"],
+            "claim_mib": v["cpart"],
+            "unreserved_mib": v["upart"],
+            "fair_share_mib": v["fair"],
+            "allowance_mib": v["allowance"],
+            "active": v["active"],
+            "last_seen": v["last_seen"],
+            "victim": victims.get(u),
+            "procs": [
+                {"pid": p.pid, "mib": p.mib, "sm": p.sm, "job": p.job, "where": p.where, "name": p.name}
+                for p in v["procs"]
+            ],
+        }
+    out_claims = []
+    for c in sorted(claims, key=lambda c: c.id):
+        info = mem["claims"][claim_key(c)]
+        at = info["active_at"]
+        if at is None:
+            at = info["event"] + cfg.claim_wait_s + cfg.kill_grace_s
+        out_claims.append(
+            {
+                "id": c.id,
+                "user": c.user,
+                "request_mib": c.request_mib,
+                "grant_mib": a["grants"][c.id],
+                "state": claim_states[c.id],
+                "first_seen": info["first_seen"],
+                "active_at": at,
+                "end": c.end,
+            }
+        )
+    out_bookings = [
+        {
+            "id": b.id,
+            "user": b.user,
+            "shards": requested[b.id],
+            "state": "running",
+            "start": b.start,
+            "end": b.end,
+            "active": str(b.id) in mem["bookings"],
+            "guarantee_mib": b.shards * cfg.shard_mib,
+            "protected": b.id in protected,
+            "slash_warned": str(b.id) in slash and slash[str(b.id)]["warned"],
+        }
+        for b in sorted(bookings, key=lambda b: b.id)
+    ]
+    out_bookings += [
+        {
+            "id": b.id,
+            "user": b.user,
+            "shards": b.shards,
+            "state": "approved",
+            "start": b.start,
+            "end": b.end,
+            "active": False,
+            "guarantee_mib": b.shards * cfg.shard_mib,
+            "protected": b.id in protected,
+            "slash_warned": False,
+        }
+        for b in sorted(upcoming, key=lambda b: (b.start, b.id))
+    ]
+    kills = [
+        {k: e[k] for k in ("user", "pid", "mib", "term_at", "kill_at", "reason")}
+        for e in mem["pending"]
+        if e["stage"] != "killed"
+    ]
+    return {
+        "ts": now,
+        "host": cfg.host,
+        "stale": stale,
+        "hold": hold,
+        "card": {
+            "total_mib": card[0],
+            "used_mib": card[1],
+            "pool_mib": cfg.pool_mib,
+            "unreserved_mib": a["unreserved"],
+            "system_mib": a["system"],
+        },
+        "fair_share_mib": a["fair"],
+        "pressure": a["pressure"],
+        "users": users,
+        "claims": out_claims,
+        "bookings": out_bookings,
+        "pending_kills": kills,
+        "warned_bookings": sorted({bid for bid, _ in mem["warned"]}),
+    }
+
+
+def on_card(job, i, n):
+    """Whether job runs on card i of n, unplaced bookings and one-card unplaced claims counting as card 0."""
+    if job.card is None:
+        return i == 0 and (n == 1 or isinstance(job, Booking))
+    return job.card == i
+
+
+def card_jobs(claims, bookings, upcoming, i, n):
+    """(claims, bookings, upcoming) of card i of n."""
+    return (
+        [c for c in claims if on_card(c, i, n)],
+        [b for b in bookings if on_card(b, i, n)],
+        [b for b in upcoming if on_card(b, i, n)],
+    )
+
+
+def card_label(i, n):
+    return f"GPU {i}: " if n > 1 else ""
+
+
+def decide_cards(cards, claims, bookings, upcoming, states, cfgs, now, stale=False, protected=frozenset(), limits=None):
+    """One decide() per card on its ((total, used, complete), procs), the per-user mail timers shared."""
+    n = len(cards)
+    mailed = {}
+    for st in states:
+        for u, t in st["policy"]["mailed"].items():
+            mailed[u] = max(t, mailed.get(u, t))
+    out = []
+    for i, ((card, procs), st, cfg) in enumerate(zip(cards, states, cfgs)):
+        cl, bk, up = card_jobs(claims, bookings, upcoming, i, n)
+        d = decide(
+            card,
+            procs,
+            cl,
+            bk,
+            up,
+            st["presence"],
+            dict(st["policy"], mailed=mailed),
+            cfg,
+            now,
+            stale,
+            st["slash"],
+            protected,
+            limits,
+        )
+        for msg in d.notices + d.warnings:
+            msg["msg"] = card_label(i, n) + msg["msg"]
+        mailed = d.mem["mailed"]
+        out.append(d)
+    for d in out:
+        d.mem["mailed"] = dict(mailed)
+    return out
+
+
+def merge_state(ds, gpus, host, now, stale):
+    """The state.json document of all cards from their decisions and nvidia-smi entries."""
+    n = len(ds)
+    cards, claims, running, approved, kills, warned, hold = [], [], [], [], [], set(), None
+    for i, (d, g) in enumerate(zip(ds, gpus)):
+        doc = d.state_json
+        cards.append(
+            {
+                "index": i,
+                "uuid": g.uuid if g else None,
+                "name": g.name if g else None,
+                **doc["card"],
+                "fair_share_mib": doc["fair_share_mib"],
+                "pressure": doc["pressure"],
+                "hold": doc["hold"],
+                "users": doc["users"],
+            }
+        )
+        claims += [dict(c, card=i) for c in doc["claims"]]
+        running += [dict(b, card=i) for b in doc["bookings"] if b["state"] == "running"]
+        approved += [dict(b, card=i) for b in doc["bookings"] if b["state"] != "running"]
+        kills += [dict(k, card=i) for k in doc["pending_kills"]]
+        warned.update(doc["warned_bookings"])
+        if hold is None and doc["hold"] is not None:
+            hold = card_label(i, n) + doc["hold"]
+    return {
+        "ts": now,
+        "host": host,
+        "stale": stale,
+        "hold": hold,
+        "pressure": any(c["pressure"] for c in cards),
+        "cards": cards,
+        "claims": sorted(claims, key=lambda c: c["id"]),
+        "bookings": sorted(running, key=lambda b: b["id"]) + sorted(approved, key=lambda b: (b["start"], b["id"])),
+        "pending_kills": kills,
+        "warned_bookings": sorted(warned),
+    }
+
+
+def pct(num, den):
+    return max(0, min(100, round(num * 100 / den))) if den else 0
+
+
+def poll_parts(d, cfg):
+    """Per-poll part, grant and SM of every running claim, booking and user's unreserved use."""
+    out = []
+    for c in d.claims:
+        u = d.users[c.user]
+        grant = d.grants[c.id]
+        part = u["cpart"] * grant // u["granted"] if u["granted"] else 0
+        out.append(
+            {
+                "user": c.user,
+                "job": c.id,
+                "kind": "claim",
+                "part": part,
+                "grant": grant,
+                "sm": u["csm"],
+                "request": c.request_mib,
+                "start": d.mem["claims"][claim_key(c)]["first_seen"],
+                "end": c.end,
+            }
+        )
+    for b in d.bookings:
+        u = d.users[b.user]
+        grant = b.shards * cfg.shard_mib
+        part = u["bpart"] * grant // u["booked"] if u["booked"] else 0
+        request = d.slash[str(b.id)]["req"] if str(b.id) in d.slash else grant
+        out.append(
+            {
+                "user": b.user,
+                "job": b.id,
+                "kind": "booking",
+                "part": part,
+                "grant": grant,
+                "sm": u["bsm"],
+                "request": request,
+                "start": b.start,
+                "end": b.end,
+            }
+        )
+    for name, u in d.users.items():
+        if u["used"] or u["active"]:
+            out.append(
+                {
+                    "user": name,
+                    "job": 0,
+                    "kind": "unreserved",
+                    "part": u["upart"],
+                    "grant": u["fair"],
+                    "sm": u["usm"],
+                    "request": 0,
+                    "start": None,
+                    "end": None,
+                }
+            )
+    return out
+
+
+def new_metrics():
+    """Metric accumulators, JSON-native."""
+    return {"bucket": None, "polls": 0, "keys": {}, "jobs": {}}
+
+
+def close_bucket(acc):
+    """Sample rows of the bucket in acc."""
+    rows = []
+    for k in sorted(acc["keys"]):
+        v = acc["keys"][k]
+        if v["kind"] == "unreserved" and v["max"] == 0:
+            continue
+        den = acc["polls"] if v["kind"] == "unreserved" else v["polls"]
+        missing = den - v["polls"]
+        rows.append(
+            {
+                "ts": acc["bucket"],
+                "user": v["user"],
+                "job_id": v["job"],
+                "kind": v["kind"],
+                "grant_mib": round(v["grant"] / v["polls"]),
+                "used_avg_mib": round(v["part"] / den),
+                "used_max_mib": v["max"],
+                "sm_avg_pct": min(100, round(v["sm"] / den)),
+                "idle_pct": pct(v["idle"] + missing, den),
+                "sm_idle_pct": pct(v["sm_idle"] + missing, den),
+            }
+        )
+    return rows
+
+
+def metrics_poll(acc, parts, now, rollup_s):
+    """Add one poll to acc and return the sample rows of a bucket that closed."""
+    start = int(now // rollup_s * rollup_s)
+    rows = []
+    if acc["bucket"] != start:
+        if acc["bucket"] is not None:
+            rows = close_bucket(acc)
+        acc.update(bucket=start, polls=0, keys={})
+    acc["polls"] += 1
+    for p in parts:
+        idle = 1 if p["part"] < MIB else 0
+        sm_idle = 1 if p["sm"] == 0 else 0
+        v = acc["keys"].setdefault(
+            f"{p['user']}/{p['job']}",
+            {
+                "user": p["user"],
+                "job": p["job"],
+                "kind": p["kind"],
+                "polls": 0,
+                "grant": 0,
+                "part": 0,
+                "max": 0,
+                "sm": 0,
+                "idle": 0,
+                "sm_idle": 0,
+            },
+        )
+        v["polls"] += 1
+        v["grant"] += p["grant"]
+        v["part"] += p["part"]
+        v["max"] = max(v["max"], p["part"])
+        v["sm"] += min(100, p["sm"])
+        v["idle"] += idle
+        v["sm_idle"] += sm_idle
+        if not p["job"]:
+            continue
+        j = acc["jobs"].setdefault(
+            str(p["job"]),
+            {
+                "user": p["user"],
+                "kind": p["kind"],
+                "request": p["request"],
+                "polls": 0,
+                "grant_min": p["grant"],
+                "grant": 0,
+                "part": 0,
+                "idle": 0,
+                "sm_idle": 0,
+            },
+        )
+        j.update(start=p["start"], end=p["end"])
+        j["polls"] += 1
+        j["grant_min"] = min(j["grant_min"], p["grant"])
+        j["grant"] += p["grant"]
+        j["part"] += p["part"]
+        j["idle"] += idle
+        j["sm_idle"] += sm_idle
+    return rows
+
+
+def job_row(job_id, j, state):
+    """bookings table row from a job accumulator."""
+    n = j["polls"]
+    return {
+        "job_id": job_id,
+        "user": j["user"],
+        "kind": j["kind"],
+        "request_mib": j["request"],
+        "start": j["start"],
+        "end": j["end"],
+        "state": state,
+        "grant_min_mib": j["grant_min"],
+        "grant_avg_mib": round(j["grant"] / n),
+        "used_avg_mib": round(j["part"] / n),
+        "usage_pct": pct(j["part"], j["grant"]),
+        "idle_pct": pct(j["idle"], n),
+        "sm_idle_pct": pct(j["sm_idle"], n),
+        "polls": n,
+    }
+
+
+def job_rows(acc, running_ids, now):
+    """(rows of running jobs, final rows of ended jobs), dropping ended jobs from acc."""
+    running, ended = [], []
+    for k in sorted(acc["jobs"], key=int):
+        if int(k) in running_ids:
+            running.append(job_row(int(k), acc["jobs"][k], "running"))
+            continue
+        j = acc["jobs"].pop(k)
+        j["end"] = min(j["end"], now) if j["end"] else now
+        ended.append(job_row(int(k), j, "done"))
+    return running, ended
+
+
+def card_metrics(accs, ds, cfgs, now, rollup_s):
+    """(sample rows with their card, rows of running jobs, final rows of ended jobs) of one poll of every card."""
+    samples, running, ended = [], [], []
+    for i, (acc, d, cfg) in enumerate(zip(accs, ds, cfgs)):
+        samples += [dict(r, card=i) for r in metrics_poll(acc, poll_parts(d, cfg), now, rollup_s)]
+        r, e = job_rows(acc, {c.id for c in d.claims} | {b.id for b in d.bookings}, now)
+        running += r
+        ended += e
+    return samples, running, ended
+
+
+def admin_comment(row):
+    return (
+        f"usage={row['usage_pct']} idle={row['idle_pct']} sm_idle={row['sm_idle_pct']} "
+        f"grant_avg_gb={round(row['grant_avg_mib'] / MIB)}"
+    )
+
+
+NUM = (int, float)
+OPT_NUM = (int, float, type(None))
+VICTIM_SHAPE = {"deadline": NUM, "reason": str}
+PENDING_SHAPE = {
+    "user": str,
+    "pid": int,
+    "start": int,
+    "uid": int,
+    "mib": int,
+    "since": NUM,
+    "term_at": NUM,
+    "kill_at": NUM,
+    "reason": str,
+    "stage": str,
+}
+CLAIM_SHAPE = {"first_seen": NUM, "event": NUM, "grant": int, "active_at": OPT_NUM}
+KEY_SHAPE = {
+    "user": str,
+    "job": int,
+    "kind": str,
+    "polls": int,
+    "grant": NUM,
+    "part": NUM,
+    "max": NUM,
+    "sm": NUM,
+    "idle": int,
+    "sm_idle": int,
+}
+JOB_SHAPE = {
+    "user": str,
+    "kind": str,
+    "request": int,
+    "polls": int,
+    "grant_min": NUM,
+    "grant": NUM,
+    "part": NUM,
+    "idle": int,
+    "sm_idle": int,
+    "start": OPT_NUM,
+    "end": OPT_NUM,
+}
+SLASH_SHAPE = {"req": int, "g": int, "next": NUM, "warned": bool, "buckets": list}
+
+
+def shaped(value, shape):
+    """value is a dict with exactly shape's keys, each of the listed JSON types."""
+    return (
+        isinstance(value, dict)
+        and set(value) == set(shape)
+        and all(isinstance(value[k], kinds) for k, kinds in shape.items())
+    )
+
+
+def valid_mem(m):
+    top = {
+        "victims": dict,
+        "pending": list,
+        "claims": dict,
+        "bookings": dict,
+        "warned": list,
+        "ending": list,
+        "mailed": dict,
+        "held": OPT_NUM,
+    }
+    return (
+        shaped(m, top)
+        and all(shaped(v, VICTIM_SHAPE) for v in m["victims"].values())
+        and all(shaped(e, PENDING_SHAPE) for e in m["pending"])
+        and all(shaped(v, CLAIM_SHAPE) for v in m["claims"].values())
+        and all(k.isdigit() and isinstance(t, NUM) for k, t in m["bookings"].items())
+        and all(
+            isinstance(w, list) and len(w) == 2 and isinstance(w[0], int) and isinstance(w[1], str) for w in m["warned"]
+        )
+        and all(isinstance(b, int) for b in m["ending"])
+        and all(isinstance(t, NUM) for t in m["mailed"].values())
+    )
+
+
+def valid_metrics(m):
+    top = {"bucket": (int, type(None)), "polls": int, "keys": dict, "jobs": dict}
+    return (
+        shaped(m, top)
+        and all(shaped(v, KEY_SHAPE) for v in m["keys"].values())
+        and all(k.isdigit() and shaped(v, JOB_SHAPE) for k, v in m["jobs"].items())
+    )
+
+
+def valid_slash(m):
+    return isinstance(m, dict) and all(
+        k.isdigit()
+        and shaped(v, SLASH_SHAPE)
+        and all(isinstance(x, list) and len(x) == 4 and all(isinstance(n, NUM) for n in x) for x in v["buckets"])
+        for k, v in m.items()
+    )
+
+
+def valid_presence(m):
+    return isinstance(m, dict) and all(isinstance(t, NUM) for t in m.values())
+
+
+def valid_queue(m):
+    return (
+        shaped(m, {"samples": list, "jobs": dict})
+        and all(isinstance(r, dict) for r in m["samples"])
+        and all(isinstance(r, dict) for r in m["jobs"].values())
+    )
+
+
+CARD_CHECKS = {"policy": valid_mem, "presence": valid_presence, "metrics": valid_metrics, "slash": valid_slash}
+
+
+def new_card_state():
+    return {"policy": new_mem(), "presence": {}, "metrics": new_metrics(), "slash": {}}
+
+
+def new_persist():
+    return {"version": PERSIST_VERSION, "cards": {"0": new_card_state()}, "queue": {"samples": [], "jobs": {}}}
+
+
+def migrate_persist(doc):
+    """A version 2 document as version 3 with its state on card 0, other documents as they are."""
+    if not isinstance(doc, dict) or doc.get("version") != 2:
+        return doc
+    queue = doc.get("queue")
+    if valid_queue(queue):
+        queue = dict(queue, samples=[dict(r, card=r.get("card", 0)) for r in queue["samples"]])
+    return {"version": PERSIST_VERSION, "cards": {"0": {k: doc.get(k) for k in CARD_CHECKS}}, "queue": queue}
+
+
+def load_persist(path):
+    """persist.json with every section that does not match its schema reset."""
+    fresh = new_persist()
+    try:
+        with open(path) as f:
+            doc = migrate_persist(json.load(f))
+    except (OSError, ValueError) as e:
+        log.info("starting fresh, %s: %s", path, e)
+        return fresh
+    if not isinstance(doc, dict) or doc.get("version") != PERSIST_VERSION:
+        log.warning("%s has another version, starting fresh", path)
+        return fresh
+    out = {"version": PERSIST_VERSION, "cards": {}}
+    if valid_queue(doc.get("queue")):
+        out["queue"] = doc["queue"]
+    else:
+        log.warning("%s: queue does not match its schema, reset", path)
+        out["queue"] = fresh["queue"]
+    cards = doc.get("cards")
+    if (
+        not isinstance(cards, dict)
+        or not cards
+        or not all(k.isdigit() and isinstance(v, dict) for k, v in cards.items())
+    ):
+        log.warning("%s: cards does not match its schema, reset", path)
+        cards = {"0": new_card_state()}
+    for i, st in cards.items():
+        out["cards"][i] = {}
+        for k, ok in CARD_CHECKS.items():
+            if ok(st.get(k)):
+                out["cards"][i][k] = st[k]
+            else:
+                log.warning("%s: card %s %s does not match its schema, reset", path, i, k)
+                out["cards"][i][k] = new_card_state()[k]
+    return out
+
+
+def sh(cmd, timeout=30):
+    """stdout of cmd, None if it fails."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=timeout, check=False)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        log.warning("%s: %s", cmd[0], e)
+        return None
+    if r.returncode:
+        log.warning("%s exited %d: %s", " ".join(cmd[:3]), r.returncode, r.stderr.strip()[:200])
+        return None
+    return r.stdout
+
+
+def parsed(what, parse, text, *args):
+    """parse(text, *args), None with a warning when it fails in any way."""
+    try:
+        return parse(text, *args)
+    except Exception as e:
+        log.warning("%s output unreadable: %s", what, e)
+        return None
+
+
+def parse_smi(text):
+    """[Gpu] in nvidia-smi index order from `nvidia-smi -q -x`, procs as [(pid, mib, name, kind)]."""
+    gpus = [parse_gpu(i, gpu) for i, gpu in enumerate(ET.fromstring(NOT_XML.sub("?", text)).iterfind("gpu"))]
+    if not gpus:
+        raise ValueError("no gpu element")
+    return gpus
+
+
+def smi_text(gpu, path):
+    return (gpu.findtext(path) or "").strip() or None
+
+
+def parse_gpu(index, gpu):
+    """Gpu of one <gpu> element, minor None when it is not a number."""
+    minor = smi_text(gpu, "minor_number")
+    mib, names, kinds, complete = {}, {}, {}, True
+    for p in gpu.iterfind("processes/process_info"):
+        pid = (p.findtext("pid") or "").strip()
+        if not pid.isdigit():
+            continue
+        pid = int(pid)
+        m = MIB_RE.match(p.findtext("used_memory") or "")
+        if m is None:
+            complete = False
+        mib[pid] = mib.get(pid, 0) + (int(m.group(1)) if m else 0)
+        names.setdefault(pid, (p.findtext("process_name") or "").strip())
+        kinds.setdefault(pid, set()).add((p.findtext("type") or "").strip())
+    total = MIB_RE.match(gpu.findtext("fb_memory_usage/total") or "")
+    used = MIB_RE.match(gpu.findtext("fb_memory_usage/used") or "")
+    return Gpu(
+        index,
+        int(minor) if minor and minor.isdigit() else None,
+        smi_text(gpu, "uuid"),
+        smi_text(gpu, "product_name"),
+        int(total.group(1)) if total else 0,
+        int(used.group(1)) if used else 0,
+        [(pid, m, names[pid], "G" if kinds[pid] == {"G"} else "C") for pid, m in sorted(mib.items())],
+        complete and total is not None and used is not None,
+    )
+
+
+def parse_pmon(text):
+    """{gpu index: {pid: sm_pct}} from `nvidia-smi pmon -c 1 -s u`, "-" read as 0."""
+    sm = {}
+    for line in text.splitlines():
+        f = line.split()
+        if len(f) < 4 or not f[0].isdigit() or not f[1].isdigit():
+            continue
+        g = sm.setdefault(int(f[0]), {})
+        g[int(f[1])] = g.get(int(f[1]), 0) + (int(f[3]) if f[3].isdigit() else 0)
+    return sm
+
+
+def device_minor(path):
+    """Minor number of a character device, None when path is missing or no character device."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return os.minor(st.st_rdev) if stat.S_ISCHR(st.st_mode) else None
+
+
+def map_cards(devices, minors, gpus):
+    """nvidia-smi position of each card's GPU, matched by device minor number, ValueError saying what to fix."""
+    by_minor = {g.minor: g.index for g in gpus if g.minor is not None}
+    seen, out = {}, []
+    for device, minor in zip(devices, minors):
+        if minor is None:
+            raise ValueError(
+                f"--card {device}: no such character device, give each card as --card "
+                f"/dev/nvidiaN:SHARDS with a device from ls /dev/nvidia[0-9]*"
+            )
+        if minor in seen:
+            raise ValueError(
+                f"--card {device} and --card {seen[minor]} are the same card (minor number "
+                f"{minor}), give each card once"
+            )
+        seen[minor] = device
+        if minor not in by_minor:
+            listed = ", ".join(str(m) for m in sorted(by_minor)) or "none"
+            raise ValueError(
+                f"--card {device} has minor number {minor}, but nvidia-smi lists GPUs with "
+                f"minor numbers {listed}, so it is no GPU card or the driver does not see it"
+            )
+        out.append(by_minor[minor])
+    return out
+
+
+def slurm_number(value):
+    """A Slurm JSON number object as a number, None when unset, infinite or zero."""
+    if isinstance(value, dict):
+        if not value.get("set") or value.get("infinite"):
+            return None
+        value = value.get("number")
+    if isinstance(value, bool) or not isinstance(value, NUM) or value <= 0:
+        return None
+    return value
+
+
+def parse_squeue(text, max_claim_gb):
+    """(running claims, running bookings, approved upcoming bookings, pending claims) from `squeue --json -a`."""
+    jobs = json.loads(text)["jobs"]
+    if not isinstance(jobs, list):
+        raise ValueError("jobs is not a list")
+    claims, bookings, upcoming, queued = [], [], [], []
+    for j in jobs:
+        jid, user, part = j.get("job_id"), j.get("user_name"), j.get("partition")
+        states = j.get("job_state")
+        if isinstance(jid, bool) or not isinstance(jid, int) or not isinstance(user, str) or not user:
+            continue
+        if not isinstance(states, list):
+            continue
+        comment = j.get("comment") if isinstance(j.get("comment"), str) else ""
+        tres = j.get("tres_per_node") if isinstance(j.get("tres_per_node"), str) else ""
+        end = slurm_number(j.get("end_time"))
+        claim = CLAIM_RE.fullmatch(comment)
+        shard = SHARD_RE.fullmatch(tres)
+        gbs = int(claim.group(1)) if claim else 0
+        ccard = int(claim.group(2)) if claim and claim.group(2) else None
+        shards = int(shard.group(2)) if shard else 0
+        bcard = int(shard.group(1)) if shard and shard.group(1) else None
+        if "RUNNING" in states:
+            if part == "commons" and claim and 1 <= gbs <= max_claim_gb:
+                claims.append(Claim(jid, user, gbs * MIB, end, ccard))
+            elif part == "reserved" and shard and shards > 0:
+                bookings.append(Booking(jid, user, shards, slurm_number(j.get("start_time")), end, bcard))
+        elif "PENDING" in states and part == "reserved" and j.get("hold") is False and shard:
+            begin = slurm_number(j.get("eligible_time")) or slurm_number(j.get("start_time"))
+            limit = slurm_number(j.get("time_limit"))
+            if begin is not None and shards > 0:
+                upcoming.append(Booking(jid, user, shards, begin, begin + limit * 60 if limit else None, bcard))
+        elif "PENDING" in states and part == "commons" and claim and 1 <= gbs <= max_claim_gb:
+            queued.append(Claim(jid, user, gbs * MIB, None, ccard))
+    return claims, bookings, upcoming, queued
+
+
+def running_view(jobs, seen):
+    """(claims, bookings, upcoming) with queued claims and upcoming bookings in seen counted as running."""
+    claims, bookings, upcoming, queued = jobs
+    return (
+        claims + [c for c in queued if c.id in seen],
+        bookings + [b._replace(end=None) for b in upcoming if b.id in seen],
+        [b for b in upcoming if b.id not in seen],
+    )
+
+
+def system_uid(uid):
+    return uid < FIRST_UID or uid >= SYSTEM_UID
+
+
+def login_of(name):
+    """name if it is a passwd login with a regular user uid."""
+    try:
+        return name if not system_uid(pwd.getpwnam(name).pw_uid) else None
+    except KeyError:
+        return None
+
+
+def subuid_owner(uid, path="/etc/subuid"):
+    """Regular login whose subordinate uid range (rootless containers) holds uid."""
+    try:
+        with open(path) as f:
+            for line in f:
+                name, start, count = line.strip().split(":")[:3]
+                if int(start) <= uid < int(start) + int(count):
+                    return login_of(name)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def slice_owner(pid):
+    """The user session that launched the process, from its cgroup path."""
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            m = SLICE_RE.search(f.read())
+        if not m or system_uid(int(m.group(1))):
+            return None
+        return pwd.getpwuid(int(m.group(1))).pw_name
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def proc_identity(pid):
+    """(start time in clock ticks, real uid) of pid, None when unreadable."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            start = int(f.read().rsplit(")", 1)[1].split()[19])
+        with open(f"/proc/{pid}/status") as f:
+            uid = next(int(line.split()[1]) for line in f if line.startswith("Uid:"))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    return start, uid
+
+
+def owner_of(uid, pid, subuid="/etc/subuid"):
+    """Login name for a process uid, None for system or unresolved owners."""
+    if uid is None:
+        return slice_owner(pid)
+    if uid < FIRST_UID:
+        return None
+    if uid >= SYSTEM_UID:
+        return subuid_owner(uid, subuid)
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return subuid_owner(uid, subuid) or slice_owner(pid)
+
+
+def user_of(pid):
+    """Login name owning pid, None for system or unresolved owners."""
+    ident = proc_identity(pid)
+    return owner_of(ident[1] if ident else None, pid)
+
+
+def job_of(pid):
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            m = JOB_RE.search(f.read())
+        return int(m.group(1)) if m else None
+    except OSError:
+        return None
+
+
+def own_jobs(procs, jobs):
+    """procs with the job dropped where Slurm has it under another user."""
+    users = {j.id: j.user for group in jobs for j in group}
+    return [p if users.get(p.job, p.owner) == p.owner else p._replace(job=None) for p in procs]
+
+
+def where_of(job, claim_ids, booking_ids):
+    if job in claim_ids:
+        return "claim"
+    if job in booking_ids:
+        return "booking"
+    return "outside"
+
+
+def open_pidfd(pid):
+    try:
+        return os.pidfd_open(pid)
+    except OSError:
+        return None
+
+
+def send_signal(fd, sig):
+    """True when sig reached the process behind the pidfd."""
+    try:
+        signal.pidfd_send_signal(fd, sig)
+    except OSError as e:
+        log.warning("%s through pidfd: %s", sig.name, e)
+        return False
+    return True
+
+
+def tty_notice(uid, line):
+    data = f"\r\n\a*** {line} ***\r\n".encode()
+    for dev in sorted(set(glob.glob("/dev/pts/[0-9]*")) | set(glob.glob("/dev/tty[0-9]*"))):
+        try:
+            if os.stat(dev).st_uid != uid:
+                continue
+            fd = os.open(dev, os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError:
+            continue
+        try:
+            os.write(fd, data)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def notify_notice(command, user, subject, msg, host):
+    """Run the notify command with one JSON notice on stdin, a failure is logged."""
+    doc = json.dumps({"to": user, "subject": subject, "text": msg, "host": host})
+    r = subprocess.run([command], input=doc, text=True, capture_output=True, timeout=NOTIFY_TIMEOUT, check=False)
+    if r.returncode:
+        log.warning("notify command for %s failed: %s", user, r.stderr.strip()[:200])
+
+
+def send_notice(n, host, command):
+    """tty and, if asked and a notify command is set, notify one user, errors logged."""
+    try:
+        uid = pwd.getpwnam(n["user"]).pw_uid
+        tty_notice(uid, f"{host}: {n['msg']}")
+        if n["mail"] and command:
+            notify_notice(command, n["user"], f"GPU memory on {host}", n["msg"], host)
+    except Exception as e:
+        log.warning("notice to %s failed: %s", n["user"], e)
+
+
+def write_json(path, doc, mode):
+    """Atomic write: tmp file and rename."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = f"{path}.tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as f:
+        json.dump(doc, f)
+        os.fchmod(f.fileno(), mode)
+    os.replace(tmp, path)
+
+
+def utc(t):
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t)) if t is not None else None
+
+
+SAMPLE_SQL = (
+    "INSERT INTO samples (ts, user, job_id, card, kind, grant_mib, used_avg_mib, used_max_mib, sm_avg_pct, "
+    "idle_pct, sm_idle_pct) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON DUPLICATE KEY UPDATE "
+    "grant_mib = VALUES(grant_mib), used_avg_mib = VALUES(used_avg_mib), "
+    "used_max_mib = VALUES(used_max_mib), sm_avg_pct = VALUES(sm_avg_pct), "
+    "idle_pct = VALUES(idle_pct), sm_idle_pct = VALUES(sm_idle_pct)"
+)
+JOB_SQL = (
+    "INSERT INTO bookings (job_id, user, kind, request_mib, `start`, `end`, state, grant_min_mib, "
+    "grant_avg_mib, used_avg_mib, usage_pct, idle_pct, sm_idle_pct, polls) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) ON DUPLICATE KEY UPDATE "
+    "`start` = VALUES(`start`), `end` = VALUES(`end`), "
+    "state = IF(state IN ('cancelled', 'denied', 'auto_cancel'), state, VALUES(state)), "
+    "grant_min_mib = VALUES(grant_min_mib), grant_avg_mib = VALUES(grant_avg_mib), "
+    "used_avg_mib = VALUES(used_avg_mib), usage_pct = VALUES(usage_pct), "
+    "idle_pct = VALUES(idle_pct), sm_idle_pct = VALUES(sm_idle_pct), polls = VALUES(polls)"
+)
+
+
+def sample_args(r):
+    return (
+        utc(r["ts"]),
+        r["user"],
+        r["job_id"],
+        r["card"],
+        r["kind"],
+        r["grant_mib"],
+        r["used_avg_mib"],
+        r["used_max_mib"],
+        r["sm_avg_pct"],
+        r["idle_pct"],
+        r["sm_idle_pct"],
+    )
+
+
+def job_args(r):
+    return (
+        r["job_id"],
+        r["user"],
+        r["kind"],
+        r["request_mib"],
+        utc(r["start"]),
+        utc(r["end"]),
+        r["state"],
+        r["grant_min_mib"],
+        r["grant_avg_mib"],
+        r["used_avg_mib"],
+        r["usage_pct"],
+        r["idle_pct"],
+        r["sm_idle_pct"],
+        r["polls"],
+    )
+
+
+class Db:
+    """MariaDB writer, one statement per row."""
+
+    def __init__(self, name):
+        self.name = name
+        self.conn = None
+
+    def close(self):
+        if self.conn is not None:
+            try:
+                self.conn.close()
+            except Exception:
+                pass
+        self.conn = None
+
+    def flush(self, samples, jobs):
+        """Write rows and return the ones to retry later, as (samples, jobs)."""
+        if not samples and not jobs:
+            return [], {}
+        try:
+            import pymysql
+        except ImportError as e:
+            log.warning("database write skipped: %s", e)
+            return samples, jobs
+        transient = (pymysql.err.OperationalError, pymysql.err.InterfaceError)
+        rows = [(SAMPLE_SQL, sample_args, "sample", r) for r in samples]
+        rows += [(JOB_SQL, job_args, "job", r) for r in jobs.values()]
+        for i, (sql, args, kind, r) in enumerate(rows):
+            try:
+                if self.conn is None:
+                    self.conn = pymysql.connect(
+                        unix_socket=DB_SOCKET,
+                        user="root",
+                        database=self.name,
+                        autocommit=True,
+                        connect_timeout=5,
+                        read_timeout=10,
+                        write_timeout=10,
+                    )
+                with self.conn.cursor() as cur:
+                    cur.execute(sql, args(r))
+            except transient as e:
+                log.warning("database unreachable, %d rows queued: %s", len(rows) - i, e)
+                self.close()
+                rest = rows[i:]
+                return (
+                    [r for _, _, k, r in rest if k == "sample"],
+                    {str(r["job_id"]): r for _, _, k, r in rest if k == "job"},
+                )
+            except Exception as e:
+                log.warning("dropping %s row %s: %s", kind, json.dumps(r, default=str)[:300], e)
+        return [], {}
+
+
+class Writer:
+    """Worker thread for AdminComment updates and database writes."""
+
+    def __init__(self, db_name, queued):
+        self.db = Db(db_name)
+        self.lock = threading.Lock()
+        self.samples = list(queued["samples"])
+        self.jobs = dict(queued["jobs"])
+        self.inflight = ([], {})
+        self.tasks = queue.Queue()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def add(self, samples, jobs):
+        with self.lock:
+            self.samples = (self.samples + samples)[-MAX_QUEUED:]
+            self.jobs.update({str(r["job_id"]): r for r in jobs})
+
+    def flush(self):
+        self.tasks.put(("flush",))
+
+    def comment(self, job_id, text):
+        self.tasks.put(("comment", job_id, text))
+
+    def snapshot(self):
+        with self.lock:
+            return {"samples": self.inflight[0] + self.samples, "jobs": {**self.inflight[1], **self.jobs}}
+
+    def run(self):
+        while True:
+            task = self.tasks.get()
+            try:
+                if task[0] == "comment":
+                    sh(["scontrol", "update", f"job={task[1]}", f"AdminComment={task[2]}"], timeout=5)
+                else:
+                    self.write()
+            except Exception:
+                log.exception("writer task %s failed", task[0])
+
+    def write(self):
+        with self.lock:
+            self.inflight = (self.samples, self.jobs)
+            self.samples, self.jobs = [], {}
+        samples, jobs = self.db.flush(*self.inflight)
+        with self.lock:
+            self.samples = (samples + self.samples)[-MAX_QUEUED:]
+            self.jobs = {**jobs, **self.jobs}
+            self.inflight = ([], {})
+
+
+class Watchdog:
+    """The polling loop: reads the cards and Slurm, applies decisions, writes state."""
+
+    def __init__(self, a, cfg, cards):
+        self.a = a
+        self.cfg = cfg
+        self.cards = cards
+        self.cfgs = [cfg._replace(pool_mib=c.pool_mib) for c in cards]
+        self.persist = load_persist(a.persist)
+        for i in range(len(cards)):
+            self.persist["cards"].setdefault(str(i), new_card_state())
+        self.states = [self.persist["cards"][str(i)] for i in range(len(cards))]
+        self.writer = Writer(a.db, self.persist["queue"])
+        self.sm = {}
+        self.jobs = None
+        self.good_squeue = None
+        self.last = None
+        self.failures = 0
+        self.hold = None
+        self.guarantees = (None, (frozenset(), {}))
+        self.next = {"pmon": 0.0, "squeue": 0.0, "save": 0.0, "minute": 0.0}
+
+    def due(self, what, mono, every):
+        if mono < self.next[what]:
+            return False
+        self.next[what] = mono + every
+        return True
+
+    def read_jobs(self, mono):
+        out = sh(["squeue", "--json", "-a"], timeout=5)
+        pool = max(c.pool_mib for c in self.cards)
+        jobs = None if out is None else parsed("squeue", parse_squeue, out, pool // MIB)
+        if jobs is None:
+            return
+        self.jobs = jobs
+        self.good_squeue = mono
+
+    def read_guarantees(self):
+        """(protected booking ids, {booking id: MiB limit}) from the dashboard, reread when the file changes."""
+        path, (seen, kept) = self.a.guarantees, self.guarantees
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            self.guarantees = (None, (frozenset(), {}))
+            return self.guarantees[1]
+        except OSError as e:
+            log.warning("cannot open %s, keeping the last guarantees: %s", path, e)
+            return kept
+        try:
+            with open(fd, "rb") as f:
+                st = os.fstat(fd)
+                mtime = st.st_mtime
+                if mtime == seen:
+                    return kept
+                if not stat.S_ISREG(st.st_mode) or st.st_size > GUARANTEES_MAX_BYTES:
+                    raise ValueError(f"not a regular file of at most {GUARANTEES_MAX_BYTES} bytes")
+                doc = json.loads(f.read(GUARANTEES_MAX_BYTES))
+            ids, limits = doc["protected"], doc["limits"]
+            if (
+                not isinstance(ids, list)
+                or not all(type(i) is int for i in ids)
+                or not isinstance(limits, dict)
+                or not all(type(v) is int and v > 0 for v in limits.values())
+            ):
+                raise ValueError("protected is not a list of job ids or limits not job ids to MiB")
+            limits = {int(k): v for k, v in limits.items()}
+        except (OSError, ValueError, TypeError, KeyError, RecursionError) as e:
+            log.warning("%s unreadable, keeping the last guarantees: %s", path, e)
+            return kept
+        self.guarantees = (mtime, (frozenset(ids), limits))
+        return self.guarantees[1]
+
+    def read_procs(self, gpu, fds, seen, polled):
+        """The Procs of gpu, without pids that started after polled, the boot time before nvidia-smi ran."""
+        procs = []
+        sm = self.sm.get(gpu.index, {})
+        for pid, mib, name, kind in gpu.procs:
+            if pid not in seen:
+                fd = open_pidfd(pid)
+                ident = proc_identity(pid)
+                if fd is not None and ident is not None:
+                    fds[pid] = fd
+                elif fd is not None:
+                    os.close(fd)
+                start, uid = ident if ident else (None, None)
+                seen[pid] = (owner_of(uid, pid), job_of(pid), start, uid)
+            owner, job, start, uid = seen[pid]
+            if start is not None and start / CLK_TCK > polled:
+                continue
+            procs.append(Proc(pid, mib, sm.get(pid, 0), owner, job, "outside", name, kind, start, uid))
+        return procs
+
+    def hold_all(self, now):
+        for st in self.states:
+            if st["policy"]["held"] is None:
+                st["policy"]["held"] = now
+
+    def read_gpus(self):
+        """This poll's Gpu of every card, None when nvidia-smi fails or misses a card."""
+        out = sh(["nvidia-smi", "-q", "-x"], timeout=10)
+        gpus = None if out is None else parsed("nvidia-smi", parse_smi, out)
+        if gpus is None:
+            return None
+        try:
+            return [gpus[k] for k in map_cards([c.device for c in self.cards], [c.minor for c in self.cards], gpus)]
+        except ValueError as e:
+            log.warning("%s, holding enforcement", e)
+            return None
+
+    def step(self, now, mono):
+        a, cfg = self.a, self.cfg
+        if self.last is not None:
+            jump = (now - self.last[0]) - (mono - self.last[1])
+            if abs(jump) > CLOCK_JUMP_S:
+                log.warning("wall clock jumped %.1f s, shifting deadlines", jump)
+                for st in self.states:
+                    shift_clock(st["policy"], st["presence"], jump)
+                    shift_slash(st["slash"], jump)
+        self.last = (now, mono)
+        if self.due("squeue", mono, 5):
+            self.read_jobs(mono)
+        if self.due("pmon", mono, 5):
+            out = sh(["nvidia-smi", "pmon", "-c", "1", "-s", "u"], timeout=5)
+            sm = None if out is None else parsed("nvidia-smi pmon", parse_pmon, out)
+            if sm is not None:
+                self.sm = sm
+        polled = time.clock_gettime(time.CLOCK_BOOTTIME)
+        gpus = self.read_gpus()
+        if gpus is None or self.jobs is None:
+            self.hold_all(now)
+            return
+        stale = mono - self.good_squeue > STALE_S
+        fds, seen = {}, {}
+        try:
+            per_card = [own_jobs(self.read_procs(g, fds, seen, polled), self.jobs) for g in gpus]
+            listed = {}
+            for procs in per_card:
+                for pr in procs:
+                    listed[pr.pid] = pr._replace(mib=listed[pr.pid].mib + pr.mib) if pr.pid in listed else pr
+            claims, bookings, upcoming = running_view(self.jobs, {pr.job for pr in listed.values()})
+            try:
+                ds = decide_cards(
+                    [((g.total, g.used, g.complete), procs) for g, procs in zip(gpus, per_card)],
+                    claims,
+                    bookings,
+                    upcoming,
+                    self.states,
+                    self.cfgs,
+                    now,
+                    stale,
+                    *self.read_guarantees(),
+                )
+                doc = merge_state(ds, gpus, cfg.host, now, stale)
+            except Exception:
+                self.failures += 1
+                log.exception("decide failed (%d in a row)", self.failures)
+                self.hold_all(now)
+                if self.failures >= MAX_FAILURES:
+                    raise SystemExit(1)
+                return
+            self.failures = 0
+            if doc["hold"] != self.hold:
+                log.warning("enforcement %s", f"held: {doc['hold']}" if doc["hold"] else "resumed")
+                self.hold = doc["hold"]
+            termed = self.send(sorted({pid for d in ds for pid in d.term}), fds, signal.SIGTERM, listed)
+            killed = self.send(sorted({pid for d in ds for pid in d.kill}), fds, signal.SIGKILL, listed)
+        finally:
+            for fd in fds.values():
+                os.close(fd)
+        for d, st, c in zip(ds, self.states, self.cfgs):
+            mark_signaled(d.mem, termed, killed, now, c)
+            st["policy"], st["presence"], st["slash"] = d.mem, d.presence, d.slash
+        self.notify(ds)
+        write_json(a.state, doc, 0o644)
+        try:
+            self.metrics(ds, now, mono)
+        except Exception:
+            log.exception("metrics failed")
+        if self.due("save", mono, 10):
+            self.save()
+
+    def send(self, pids, fds, sig, by_pid):
+        sent = set()
+        for pid in pids:
+            pr = by_pid[pid]
+            if pid not in fds:
+                log.warning("%s pid %d skipped, no pidfd", sig.name, pid)
+                continue
+            if send_signal(fds[pid], sig):
+                log.info("%s pid %d (%s, %d MiB)", sig.name, pid, pr.owner, pr.mib)
+                sent.add(pid)
+        return sent
+
+    def notify(self, ds):
+        for n in [n for d in ds for n in d.notices + d.warnings]:
+            log.info("notice to %s: %s", n["user"], n["msg"])
+            threading.Thread(target=send_notice, args=(n, self.cfg.host, self.a.notify_command), daemon=True).start()
+
+    def metrics(self, ds, now, mono):
+        samples, running, ended = card_metrics(
+            [st["metrics"] for st in self.states], ds, self.cfgs, now, self.a.rollup_min * 60
+        )
+        minute = self.due("minute", mono, 60)
+        if minute:
+            for r in running:
+                self.writer.comment(r["job_id"], admin_comment(r))
+        self.writer.add(samples, ended + (running if minute else []))
+        if minute or ended or samples:
+            self.writer.flush()
+
+    def save(self):
+        self.persist["queue"] = self.writer.snapshot()
+        try:
+            write_json(self.a.persist, self.persist, 0o600)
+        except OSError as e:
+            log.warning("cannot save %s: %s", self.a.persist, e)
+
+
+STOP = threading.Event()
+
+
+def stop(signum, frame):
+    STOP.set()
+
+
+def bounded(kind, low, strict):
+    def parse(text):
+        v = kind(text)
+        if v < low or (strict and v == low):
+            raise argparse.ArgumentTypeError(f"{text} must be {'above' if strict else 'at least'} {low}")
+        return v
+
+    return parse
+
+
+def card_spec(text):
+    device, _, shards = text.rpartition(":")
+    if not device or not shards.isdigit() or int(shards) == 0:
+        raise argparse.ArgumentTypeError(
+            f"{text} is not DEVICE:SHARDS, for example /dev/nvidia0:88 with SHARDS a whole number above 0"
+        )
+    return device, int(shards)
+
+
+def parse_args(argv=None):
+    pos_int, pos_float, nonneg_int = bounded(int, 0, True), bounded(float, 0, True), bounded(int, 0, False)
+    ap = argparse.ArgumentParser(description="Share GPU memory between bookings, claims and unreserved use.")
+    ap.add_argument("--interval", type=pos_float, default=1.0, help="seconds between polls")
+    ap.add_argument("--shard-gb", type=pos_int, default=1, help="GB per Slurm shard")
+    ap.add_argument(
+        "--card",
+        type=card_spec,
+        action="append",
+        metavar="DEVICE:SHARDS",
+        help="a GPU card and the shards its claims and bookings share, repeated in card order, "
+        "for example --card /dev/nvidia0:88 --card /dev/nvidia1:10",
+    )
+    ap.add_argument(
+        "--active-window-min",
+        type=nonneg_int,
+        default=10,
+        help="minutes a user counts as active after their last unreserved GPU use",
+    )
+    ap.add_argument(
+        "--claim-wait-s", type=nonneg_int, default=300, help="seconds victims get to free memory for a new claim"
+    )
+    ap.add_argument(
+        "--booking-warn-min",
+        type=nonneg_int,
+        default=15,
+        help="minutes before a booking starts or ends that users are warned",
+    )
+    ap.add_argument("--kill-grace-s", type=nonneg_int, default=15, help="seconds from SIGTERM to SIGKILL")
+    ap.add_argument("--rollup-min", type=pos_int, default=5, help="minutes per usage sample")
+    ap.add_argument(
+        "--room-mib",
+        type=nonneg_int,
+        default=2048,
+        help="unreserved MiB kept free under pressure for a newcomer's CUDA context",
+    )
+    ap.add_argument(
+        "--notify-command",
+        default="",
+        help="executable that gets each mailed notice as one JSON object on stdin, empty disables it",
+    )
+    ap.add_argument("--db", default="dibs", help="MariaDB database for samples and bookings")
+    ap.add_argument("--state", default="/run/dibs-watchdog/state.json", help="live state file")
+    ap.add_argument(
+        "--persist",
+        default="/var/lib/dibs-watchdog/persist.json",
+        help="timers, presence and metric accumulators kept across restarts",
+    )
+    ap.add_argument(
+        "--guarantees",
+        default="/var/lib/dibs/guarantees.json",
+        help="protected booking ids and user-chosen booking limits from the dashboard",
+    )
+    ap.add_argument("--once", action="store_true", help="poll once and exit")
+    ap.add_argument("-v", action="store_true", help="debug logging")
+    a = ap.parse_args(argv)
+    if not a.card:
+        ap.error("give every GPU card as --card DEVICE:SHARDS in card order, for example --card /dev/nvidia0:88")
+    return a
+
+
+def start_cards(specs, shard_mib):
+    """[Card] of the --card specs, ValueError when a device is missing or nvidia-smi lists no GPU for it."""
+    devices = [d for d, _ in specs]
+    minors = [device_minor(d) for d in devices]
+    out = sh(["nvidia-smi", "-q", "-x"], timeout=10)
+    gpus = None if out is None else parsed("nvidia-smi", parse_smi, out)
+    if gpus is None:
+        raise ValueError("nvidia-smi -q -x gave no readable GPU list, so the cards cannot be matched")
+    map_cards(devices, minors, gpus)
+    return [Card(d, m, shards * shard_mib) for (d, shards), m in zip(specs, minors)]
+
+
+def main():
+    a = parse_args()
+    logging.basicConfig(level=logging.DEBUG if a.v else logging.INFO, format="%(levelname)s %(message)s")
+    try:
+        cards = start_cards(a.card, a.shard_gb * MIB)
+    except ValueError as e:
+        log.error("%s. dibs-watchdog exits, fix --card or the driver and restart it", e)
+        return 1
+    cfg = Config(
+        pool_mib=cards[0].pool_mib,
+        shard_mib=a.shard_gb * MIB,
+        active_window_s=a.active_window_min * 60,
+        claim_wait_s=a.claim_wait_s,
+        booking_warn_s=a.booking_warn_min * 60,
+        kill_grace_s=a.kill_grace_s,
+        room_mib=a.room_mib,
+        host=socket.gethostname().split(".")[0],
+    )
+    w = Watchdog(a, cfg, cards)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    try:
+        while not STOP.is_set():
+            started = time.monotonic()
+            try:
+                w.step(time.time(), started)
+            except Exception:
+                log.exception("poll failed")
+            if a.once:
+                break
+            STOP.wait(max(0.0, a.interval - (time.monotonic() - started)))
+    finally:
+        w.save()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

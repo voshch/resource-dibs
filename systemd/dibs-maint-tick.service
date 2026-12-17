@@ -1,0 +1,6 @@
+[Unit]
+Description=Maintenance windows: warn, close logins and log everyone out, reopen
+StartLimitIntervalSec=0
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/dibs-maint tick

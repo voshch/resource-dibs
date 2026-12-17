@@ -1,0 +1,6 @@
+[Unit]
+Description=dibs dashboard port, held while the server restarts
+[Socket]
+ListenStream=127.0.0.1:8470
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,12 @@
+[Unit]
+Description=Per-user RAM, CPU and disk history, host samples and OOM events
+After=mariadb.service
+[Service]
+ExecStart=/usr/local/sbin/dibs-metrics
+StateDirectory=dibs-metrics
+Restart=always
+RestartSec=5
+OOMScoreAdjust=-900
+Nice=-5
+[Install]
+WantedBy=multi-user.target

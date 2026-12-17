@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""notify_command example: mail one notice through the local sendmail."""
+
+import json
+import subprocess
+import sys
+
+notice = json.load(sys.stdin)
+to = "root" if notice["to"] == "admins" else notice["to"]
+subject = notice["subject"] or f"dibs on {notice['host']}"
+subprocess.run(
+    ["/usr/sbin/sendmail", "-i", "--", to],
+    input=f"To: {to}\nSubject: {subject}\n\n{notice['text']}\n",
+    text=True,
+    check=True,
+)

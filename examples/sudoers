@@ -1,0 +1,1 @@
+dibs ALL=(%dibs-users, !%dibs-admins, !%sudo, !%docker) NOPASSWD: /usr/bin/sbatch

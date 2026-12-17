@@ -1,0 +1,1994 @@
+#!/usr/bin/env python3
+"""dibs - who holds GPU card memory, and claims and bookings of it.
+
+Talks to the dashboard API on its unix socket, which knows the caller from
+the socket peer. Claims and bookings are submitted with sbatch as the caller
+after the API checks them, and the watchdog enforces the grants.
+"""
+
+import argparse
+import contextlib
+import datetime
+import http.client
+import json
+import os
+import pwd
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+
+CLIENT_CONF = "/etc/dibs/client.json"
+CLI = "dibs"
+SOCKET = "/run/dibs/api.sock"
+VERSION = "1.0.0"
+SBATCH = "/usr/bin/sbatch"
+SBATCH_TIMEOUT_S = 120
+PREFIX = "/api/v1"
+DASHBOARD_PORT = 8470
+POLL_S = 2.0
+LEAD_S = 24 * 3600
+WINDOW_S = 366 * 86400
+NEXT_BOOKINGS = 5
+NOTE_WIDTH = 40
+MAINT_REASON_WIDTH = 60
+STALE_S = 30
+PARTITION = {"claim": "commons", "booking": "reserved"}
+JOB_NAME = {"claim": "gpu-claim", "booking": "gpu-booking"}
+ENDED = ("done", "cancelled", "denied")
+
+DUR_RE = re.compile(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?")
+CLOCK_RE = re.compile(r"(?:(\d+)-)?(\d+):(\d\d):(\d\d)")
+HHMM_RE = re.compile(r"(tomorrow\s+)?(\d{1,2}):(\d\d)")
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+TRANSIENT = (500, 503)
+
+GB_FMT = "  GB     whole GB of card memory (1 GB = 1024 MiB), like 40"
+DUR_FMT = "  DUR    90m, 3h, 1d, 1d12h, HH:MM:SS or D-HH:MM:SS"
+WHEN_FMT = """\
+  WHEN   now, 14:00 (the next 14:00), "tomorrow 09:00", now+2h, or local
+         2026-10-06T14:00 (seconds and an offset like +08:00 allowed)"""
+ID_FMT = "  ID     job id as claim, book and {cli} bookings print it, like 123"
+WINDOW_FMT = "  ID     window id as {cli} maint prints it, like 3"
+
+USAGE = [
+    ("", "card usage by user, your allowance, claims, next bookings"),
+    (
+        "claim GB --for DUR [--from WHEN] [--detach] [--cpus N] [--mem GB] [-- CMD ...]",
+        "short-term memory, granted within minutes",
+    ),
+    (
+        "book GB --for DUR --from WHEN [--note TEXT] [--protect TEXT] [--cpus N] [--mem GB] [-- CMD ...]",
+        "long-term memory, guaranteed once an admin approves",
+    ),
+    ("bookings", "all claims and bookings: running, upcoming, pending"),
+    ("cancel ID", "end your claim or booking early, or withdraw it"),
+    ("modify ID [--gb GB] [--for DUR]", "shrink your booking, or resize or extend your claim"),
+    ("history [--user U] [--since DUR]", "past claims and bookings and how much they used"),
+    ("wait [--exec] ID [-- CMD ...]", "block until claim or booking ID has its grant active, then run CMD"),
+    ("env [ID]", "print CUDA_VISIBLE_DEVICES for your running claims and bookings"),
+    ("approve ID [--reason TEXT]", "admins: approve a pending booking"),
+    ("protected ID [--reason TEXT]", "admins: approve a pending booking with protection from VRAM slashing"),
+    ("deny ID REASON", "admins: deny a pending booking"),
+    ("maint [list]", "maintenance windows: logins closed, everyone but admins logged out"),
+    ("maint add WHEN DUR REASON ... [--cancel-overlapping]", None),
+    ("maint change ID [--from WHEN] [--for DUR] [--reason TEXT] [--cancel-overlapping]", None),
+    ("maint cancel ID", None),
+    ("maint end ID", "admins: schedule, change, cancel or end a window"),
+]
+USAGE_INLINE = 14
+
+HELP = """\
+{cli} - share GPU card memory on this box
+
+usage:
+{usage}
+
+memory comes in three tiers:
+  booking    up to the booking limit, approved by an admin, guaranteed while it runs, reduced when unused
+  claim      short-term ({cli} shows how long yours may run), at most GB. When the
+             pool is short, it adds to your running bookings up to your fair share
+  the rest   free to use while the card has room. Under pressure the users furthest
+             over their fair share of it lose processes, largest first. What you
+             book counts toward that share, claims do not
+Each card is its own pool with these tiers. The dashboard picks the card of every
+claim and booking, {cli} env prints CUDA_VISIBLE_DEVICES for it.
+
+formats:
+{GB_FMT}
+{DUR_FMT}
+{WHEN_FMT}
+{ID_FMT}
+
+options:
+  --api-socket PATH   API socket (default {SOCKET}, or $DIBS_SOCKET)
+  --version           print the version of dibs
+
+examples:
+  {cli} claim 20 --for 3h -- python train.py
+  {cli} book 40 --for 1d --from "tomorrow 09:00" --note "thesis runs"
+
+next: {cli} with no arguments shows card usage, {cli} VERB --help explains a verb
+"""
+
+CLAIM_HELP = """\
+{cli} claim - hold card memory for a limited time, starting now or soon
+
+usage:
+  {cli} claim GB --for DUR [--from WHEN]
+      procless claim: holds GB for DUR while you start work yourself
+  {cli} claim GB --for DUR [--from WHEN] -- CMD ...
+      waits for the grant, runs CMD here with your environment and directory,
+      cancels the claim when CMD exits and exits with CMD's status
+  {cli} claim GB --for DUR [--from WHEN] --detach [--cpus N] [--mem GB] -- CMD ...
+      submits CMD as a Slurm batch job that starts once the grant is active,
+      output in ~/{cli}-ID.log
+
+Claims are granted in full while the card's pool has room. When it is short, the pool
+is split fairly per user over running bookings plus claims: your booking stays whole
+and counts toward your share, and all your claims on the card share what is left of it.
+On a box with several cards the dashboard picks the card, claim prints it, and CMD
+runs with CUDA_VISIBLE_DEVICES set to it. Without CMD, run the export line it prints.
+Users over their share get a few minutes to free memory, then it is active.
+A claim that ends or is preempted never restarts, claim again to keep going.
+Claims run for a limited time. Busy claims raise that limit for your later
+claims, while idle ones lower it. Your claim waste on the dashboard, from -1
+(best) to +1 (worst), shows where you stand. {cli} shows your current limit.
+
+options:
+  GB            card memory to claim
+  --for DUR     how long, cut to your current limit
+  --from WHEN   start later instead of now
+  --detach      run CMD as a batch job and return at once
+  --cpus N      CPUs of the batch job (default 4)
+  --mem GB      RAM of the batch job (default: the Slurm default)
+
+formats:
+{GB_FMT}
+{DUR_FMT}
+{WHEN_FMT}
+
+examples:
+  {cli} claim 20 --for 3h
+  {cli} claim 20 --for 3h -- python train.py --epochs 10
+  {cli} claim 20 --for 3h --detach --cpus 8 -- python train.py
+
+next: {cli} shows your claim and its grant, {cli} env ID prints its card, {cli} cancel ID ends it early
+"""
+
+BOOK_HELP = """\
+{cli} book - ask for guaranteed card memory, up to the booking limit, approved by an admin
+
+usage:
+  {cli} book GB --for DUR --from WHEN [--note TEXT] [--protect TEXT]
+      procless booking: GB are yours from WHEN for DUR once approved
+  {cli} book GB --for DUR --from WHEN [--note TEXT] [--protect TEXT] [--cpus N] [--mem GB] -- CMD ...
+      the same, and CMD runs as a Slurm batch job when the booking starts,
+      output in ~/{cli}-ID.log
+
+Bookings wait for approval. Book at least 24 h ahead so an admin sees it in time.
+A booking still pending when WHEN arrives is cancelled and you get mail.
+Approved bookings never overlap above the pool of their card, so the memory is
+guaranteed. On a box with several cards book prints the card the booking is proposed
+for and its export line. Approval may move it to another card, {cli} env ID prints
+the card once it runs, and CMD runs with CUDA_VISIBLE_DEVICES set to it.
+A running booking that uses much less than it booked may have its guarantee cut
+(VRAM slashing). --protect asks to keep the full booking even if usage stays low,
+like a job that loads its model or data and ramps up later. An admin decides
+when approving, and the mail says whether protection was granted.
+
+options:
+  GB            card memory to book
+  --for DUR     how long, at most the booking limit
+  --from WHEN   when it starts
+  --note TEXT   what it is for, shown to the admins (asked for on a terminal)
+  --protect TEXT
+                optional, ask to keep the full booking even if usage stays low, like
+                a job that ramps up later. TEXT says why, an admin decides
+  --cpus N      CPUs of the batch job (default 4)
+  --mem GB      RAM of the batch job (default: the Slurm default)
+
+formats:
+{GB_FMT}
+{DUR_FMT}
+{WHEN_FMT}
+
+examples:
+  {cli} book 40 --for 1d --from "tomorrow 09:00" --note "thesis runs"
+  {cli} book 40 --for 1d --from "tomorrow 09:00" --note "thesis runs" \\
+      --protect "loads the dataset for 2 h before training"
+
+next: {cli} bookings shows it as pending, you get mail when it is decided
+"""
+
+BOOKINGS_HELP = """\
+{cli} bookings - all claims and bookings
+
+usage:
+  {cli} bookings
+      every running claim and booking, then upcoming and pending bookings in
+      start order, with GB granted / requested and the note. A pending booking
+      that asks for protection from VRAM slashing shows "protect asked" and the
+      reason, one approved with it shows "protected". On a box with several
+      cards CARD is the card of each, proposed for a pending booking
+
+example:
+  {cli} bookings
+
+next: {cli} cancel ID ends one of yours, modify ID shrinks it, admins approve ID, protected ID or deny ID REASON
+"""
+
+CANCEL_HELP = """\
+{cli} cancel - end a claim or booking early, or withdraw a pending booking
+
+usage:
+  {cli} cancel ID
+      cancels claim or booking ID. Yours only, admins any.
+      A batch job running under it ends too.
+
+formats:
+{ID_FMT}
+
+example:
+  {cli} cancel 123
+
+next: {cli} bookings lists the ids
+"""
+
+MODIFY_HELP = """\
+{cli} modify - shrink a booking, or resize or extend a claim, in place
+
+usage:
+  {cli} modify ID [--gb GB] [--for DUR]
+      --gb GB    new memory. A booking only gets smaller: before it starts its
+                 request shrinks, while it runs its guarantee does. A claim
+                 may go up or down.
+      --for DUR  new length, counted from the start. A booking only gets
+                 shorter. A claim runs at most your current limit from its
+                 start, which {cli} shows.
+      Give one or both. Yours only, admins any. To grow a booking, book again.
+
+formats:
+{GB_FMT}
+{DUR_FMT}
+{ID_FMT}
+
+examples:
+  {cli} modify 124 --gb 16
+  {cli} modify 123 --for 3h
+
+next: {cli} bookings shows the new size and end
+"""
+
+HISTORY_HELP = """\
+{cli} history - past claims and bookings and how much they used
+
+usage:
+  {cli} history [--user U] [--since DUR]
+      claims and bookings since DUR ago with usage, idle and SM-idle percent,
+      then GB-hours booked, idle and used outside claims and bookings per user.
+      On a box with several cards CARD is the card each ran on
+
+options:
+  --user U      only this user (default: as the server decides, normally you)
+  --since DUR   how far back (default 30d)
+
+formats:
+{DUR_FMT}
+
+example:
+  {cli} history --since 7d
+
+next: the dashboard shows the same with charts, its address is on the last line of {cli}
+"""
+
+WAIT_HELP = """\
+{cli} wait - block until a claim or booking has its grant active
+
+usage:
+  {cli} wait ID
+      checks every 2 s, exits 0 once ID is active and 1 if it is gone
+      (cancelled, ended, or never existed)
+  {cli} wait --exec ID -- CMD ...
+      the same, then runs CMD in place of {cli} once ID is active, with
+      CUDA_VISIBLE_DEVICES set to the card of ID when the box has several cards.
+      Exits 1 if ID is gone, 127 if CMD cannot run, else with the status of CMD
+
+formats:
+{ID_FMT}
+
+examples:
+  {cli} claim 20 --for 3h && {cli} wait 123 && python train.py
+  {cli} wait --exec 123 -- python train.py --epochs 10
+
+next: {cli} bookings lists the ids, {cli} env ID prints the card of one
+"""
+
+ENV_HELP = """\
+{cli} env - print CUDA_VISIBLE_DEVICES for the cards of your running grants
+
+usage:
+  {cli} env
+      prints export CUDA_VISIBLE_DEVICES=GPU-... naming the cards of all your
+      running claims and bookings, for eval in a shell. Exits 1 with the reason
+      when you have none or their cards have no known device id
+  {cli} env ID
+      the same for claim or booking ID only, yours or not
+
+formats:
+{ID_FMT}
+
+examples:
+  eval "$({cli} env)"
+  eval "$({cli} env 123)" && python train.py
+
+next: {cli} shows your claims and bookings, {cli} claim or book gets one
+"""
+
+APPROVE_HELP = """\
+{cli} approve - admins: approve a pending booking
+
+usage:
+  {cli} approve ID [--reason TEXT]
+      releases booking ID so it starts at its time, logs the decision and
+      mails the requester. Refused if no card has room for it next to the
+      approved bookings. It may move to another card that has.
+
+options:
+  --reason TEXT   optional, goes into the log and the mail
+
+formats:
+{ID_FMT}
+
+example:
+  {cli} approve 125 --reason "fits next to the thesis runs"
+
+next: {cli} bookings shows pending bookings, {cli} protected ID or deny ID REASON decides one
+"""
+
+PROTECTED_HELP = """\
+{cli} protected - admins: approve a pending booking with protection from VRAM slashing
+
+usage:
+  {cli} protected ID [--reason TEXT]
+      approves booking ID like {cli} approve, and the watchdog never cuts its
+      guarantee while it uses less than booked. Only for bookings whose requester
+      asked for protection ("protect asked" in {cli} bookings). The mail tells
+      the requester it is protected.
+
+options:
+  --reason TEXT   optional, goes into the log and the mail
+
+formats:
+{ID_FMT}
+
+example:
+  {cli} protected 125 --reason "the loader ramps up for two hours"
+
+next: {cli} bookings shows it as protected, {cli} approve ID approves without protection
+"""
+
+DENY_HELP = """\
+{cli} deny - admins: deny a pending booking
+
+usage:
+  {cli} deny ID REASON
+      cancels booking ID, logs the decision and mails the requester the reason
+
+formats:
+{ID_FMT}
+  REASON the rest of the line, quotes optional
+
+example:
+  {cli} deny 125 overlaps the ICRA deadline runs, book after the 10th
+
+next: {cli} bookings shows pending bookings, {cli} approve ID or protected ID accepts one
+"""
+
+MAINT_HELP = """\
+{cli} maint - maintenance windows, when this box is closed for work
+
+usage:
+  {cli} maint [list]
+      scheduled and active windows with id, state, start, end, length, reason
+      and who set it, or "no maintenance scheduled"
+  {cli} maint add WHEN DUR REASON ... [--cancel-overlapping]
+      admins: schedule a window
+  {cli} maint change ID [--from WHEN] [--for DUR] [--reason TEXT] [--cancel-overlapping]
+      admins: move, resize or reword a window
+  {cli} maint cancel ID
+      admins: cancel a scheduled window
+  {cli} maint end ID
+      admins: end an active window now
+
+A window closes the box. At its start every user except admins is logged out and
+their running jobs are cancelled, and logins stay closed until it ends. Claims and
+bookings that would run into a window are refused. Everyone sees the windows
+coming in {cli} and on the dashboard. Only admins can add, change, cancel or
+end them. Each verb has its own help, like {cli} maint add --help.
+
+formats:
+{DUR_FMT}
+{WHEN_FMT}
+{WINDOW_FMT}
+
+examples:
+  {cli} maint
+  {cli} maint add "tomorrow 06:00" 4h driver update
+
+next: {cli} maint VERB --help explains a verb, {cli} shows the next window
+"""
+
+MAINT_LIST_HELP = """\
+{cli} maint list - scheduled and active maintenance windows
+
+usage:
+  {cli} maint list
+  {cli} maint
+      one row per scheduled or active window with its id, state, start, end,
+      length, reason and who set it, or "no maintenance scheduled". Any user
+      can list them
+
+example:
+  {cli} maint
+
+next: admins schedule one with {cli} maint add, the bare {cli} shows the next window too
+"""
+
+MAINT_ADD_HELP = """\
+{cli} maint add - admins: schedule a maintenance window
+
+usage:
+  {cli} maint add WHEN DUR REASON ... [--cancel-overlapping]
+      closes the box from WHEN for DUR. At its start every user except admins is
+      logged out, their running jobs are cancelled and logins stay closed until it
+      ends. WHEN may be now, at most 90 days ahead, DUR at most 7d. Windows may
+      not overlap. Claims and bookings that would run into it are refused from
+      then on, and the claims and bookings already there are listed first:
+        a claim or booking running into the start is trimmed to end there
+        an approved booking or a claim starting inside the window is cancelled
+        a pending booking is denied
+      Nothing changes and the exit status is 1 until you repeat the command with
+      --cancel-overlapping, which applies those actions
+
+options:
+  --cancel-overlapping   apply the listed trims, cancellations and denials
+
+formats:
+{WHEN_FMT}
+{DUR_FMT}
+  REASON the rest of the line, quotes optional, shown to users
+
+examples:
+  {cli} maint add "tomorrow 06:00" 4h driver update
+  {cli} maint add now 30m reboot for the kernel --cancel-overlapping
+
+next: {cli} maint lists windows, {cli} maint change ID or cancel ID corrects one
+"""
+
+MAINT_CHANGE_HELP = """\
+{cli} maint change - admins: move, resize or reword a maintenance window
+
+usage:
+  {cli} maint change ID [--from WHEN] [--for DUR] [--reason TEXT] [--cancel-overlapping]
+      changes a scheduled window (start, length and reason) or an active one (only
+      length and reason). Give at least one of --from, --for and --reason. For an
+      active window DUR is the new total length counted from its start, and it
+      must end in the future. Conflicts with claims and bookings are listed and
+      resolved as in {cli} maint add, nothing changes and the exit status is 1
+      until you repeat the command with --cancel-overlapping
+
+options:
+  --from WHEN            new start, scheduled windows only
+  --for DUR              new length
+  --reason TEXT          new reason
+  --cancel-overlapping   apply the listed trims, cancellations and denials
+
+formats:
+{WHEN_FMT}
+{DUR_FMT}
+{WINDOW_FMT}
+
+examples:
+  {cli} maint change 3 --for 6h
+  {cli} maint change 3 --from "tomorrow 07:00" --reason "driver update, moved"
+
+next: {cli} maint shows the window as changed, {cli} maint cancel ID drops it
+"""
+
+MAINT_CANCEL_HELP = """\
+{cli} maint cancel - admins: cancel a scheduled maintenance window
+
+usage:
+  {cli} maint cancel ID
+      cancels window ID before it starts. Refused once it is active, use
+      {cli} maint end ID then
+
+formats:
+{WINDOW_FMT}
+
+example:
+  {cli} maint cancel 3
+
+next: {cli} maint lists the windows left
+"""
+
+MAINT_END_HELP = """\
+{cli} maint end - admins: end an active maintenance window now
+
+usage:
+  {cli} maint end ID
+      ends window ID now, so logins are open again. Refused while it is only
+      scheduled, use {cli} maint cancel ID then
+
+formats:
+{WINDOW_FMT}
+
+example:
+  {cli} maint end 3
+
+next: {cli} maint lists the windows left
+"""
+
+FORMATS = {"GB_FMT": GB_FMT, "DUR_FMT": DUR_FMT, "WHEN_FMT": WHEN_FMT, "ID_FMT": ID_FMT, "WINDOW_FMT": WINDOW_FMT}
+
+
+def usage_text(cli):
+    """The usage rows of the top-level help, descriptions in one column sized for the CLI name."""
+    col = len(cli) + 1 + USAGE_INLINE + 3
+    rows = []
+    for rest, desc in USAGE:
+        head = f"{cli} {rest}".rstrip()
+        if desc is None:
+            rows.append(f"  {head}")
+        elif len(rest) <= USAGE_INLINE:
+            rows.append(f"  {head:<{col}}{desc}")
+        else:
+            rows += [f"  {head}", " " * (col + 2) + desc]
+    return "\n".join(rows)
+
+
+def render(template, cli):
+    """A help template with the CLI name and the shared format blocks filled in."""
+    fmts = {k: v.format(cli=cli) for k, v in FORMATS.items()}
+    return template.format(cli=cli, SOCKET=SOCKET, usage=usage_text(cli), **fmts)
+
+
+class Down(Exception):
+    """The API socket is missing, refuses, or does not answer."""
+
+
+class Failed(Exception):
+    """The API answered with an error status."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
+class Unregistered(Failed):
+    """sbatch submitted the job but the API did not register it."""
+
+    def __init__(self, job_id, cause):
+        super().__init__(
+            0,
+            f"job {job_id} was submitted but not registered: {cause}. "
+            f"The job exists, {CLI} cancel {job_id} removes it.",
+        )
+        self.job_id = job_id
+        self.cause = cause
+
+
+class UnixConnection(http.client.HTTPConnection):
+    """HTTP over a unix stream socket."""
+
+    def __init__(self, path, timeout=30):
+        super().__init__("localhost", timeout=timeout)
+        self.socket_path = path
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self.socket_path)
+        except OSError:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def reason(exc):
+    if isinstance(exc, OSError) and exc.strerror:
+        return exc.strerror
+    return str(exc) or type(exc).__name__
+
+
+class Api:
+    """JSON calls to the dashboard API."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def call(self, method, url, body=None, **query):
+        query = {k: v for k, v in query.items() if v is not None}
+        if query:
+            url += "?" + urllib.parse.urlencode(query)
+        data = None if body is None else json.dumps(body).encode()
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        conn = UnixConnection(self.path)
+        try:
+            conn.request(method, PREFIX + url, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        except (OSError, http.client.HTTPException) as e:
+            raise Down(f"{self.path}: {reason(e)}") from None
+        finally:
+            conn.close()
+        text = raw.decode(errors="replace")
+        try:
+            payload = json.loads(text) if text.strip() else {}
+        except ValueError:
+            payload = None
+        if resp.status >= 400:
+            msg = payload.get("error") if isinstance(payload, dict) else None
+            raise Failed(resp.status, msg or text.strip() or f"HTTP {resp.status} {resp.reason}")
+        if payload is None:
+            raise Failed(resp.status, f"the API answered with something that is not JSON: {text[:200]}")
+        return payload
+
+
+def parse_dur(text):
+    """Seconds in a duration like 90m, 3h, 1d12h, HH:MM:SS or D-HH:MM:SS."""
+    s = text.strip()
+    m = CLOCK_RE.fullmatch(s)
+    if m:
+        d, h, mi, se = (int(x or 0) for x in m.groups())
+        if mi < 60 and se < 60:
+            secs = d * 86400 + h * 3600 + mi * 60 + se
+            if secs > 0:
+                return secs
+    m = DUR_RE.fullmatch(s)
+    if m and any(m.groups()):
+        d, h, mi = (int(x or 0) for x in m.groups())
+        secs = d * 86400 + h * 3600 + mi * 60
+        if secs > 0:
+            return secs
+    raise ValueError(f"{text!r} is not a duration, use 90m, 3h, 1d, 1d12h, HH:MM:SS or D-HH:MM:SS")
+
+
+def parse_when(text, now):
+    """Unix time of a start like now, 14:00, tomorrow 09:00, now+2h or ISO 8601 local."""
+    s = text.strip()
+    bad = ValueError(f'{text!r} is not a time, use now, 14:00, "tomorrow 09:00", now+2h or 2026-10-06T14:00')
+    if s == "now":
+        return now
+    if s.startswith("now+"):
+        try:
+            return now + parse_dur(s[4:])
+        except ValueError:
+            raise bad from None
+    m = HHMM_RE.fullmatch(s)
+    if m:
+        h, mi = int(m.group(2)), int(m.group(3))
+        if h > 23 or mi > 59:
+            raise bad
+        base = datetime.datetime.fromtimestamp(now)
+        if m.group(1):
+            base += datetime.timedelta(days=1)
+        t = base.replace(hour=h, minute=mi, second=0, microsecond=0)
+        if not m.group(1) and t.timestamp() <= now:
+            t += datetime.timedelta(days=1)
+        return t.timestamp()
+    try:
+        return datetime.datetime.fromisoformat(s).timestamp()
+    except ValueError:
+        raise bad from None
+
+
+def fmt_time(ts):
+    """Local time like Mon 06 Oct 14:00."""
+    if ts is None:
+        return "?"
+    return time.strftime("%a %d %b %H:%M", time.localtime(ts))
+
+
+def fmt_dur(secs):
+    """Duration like 45m, 3h, 2h 30m, 1d or 1d 2h."""
+    mins = max(0, round(secs / 60))
+    d, mins = divmod(mins, 1440)
+    h, mins = divmod(mins, 60)
+    if d:
+        return f"{d}d {h}h" if h else f"{d}d"
+    if h:
+        return f"{h}h {mins}m" if mins else f"{h}h"
+    return f"{mins}m"
+
+
+def fmt_rel(ts, now):
+    delta = ts - now
+    if abs(delta) < 30:
+        return "now"
+    return f"in {fmt_dur(delta)}" if delta > 0 else f"{fmt_dur(-delta)} ago"
+
+
+def fmt_at(ts, now):
+    if ts is None:
+        return "?"
+    return f"{fmt_time(ts)} ({fmt_rel(ts, now)})"
+
+
+def gb(mib):
+    return f"{mib / 1024:.1f}"
+
+
+def gbf(value):
+    return "-" if value is None else f"{float(value):.1f}"
+
+
+def pct(value):
+    return "-" if value is None else f"{value}%"
+
+
+def clean(text):
+    """Text from other users with terminal control characters replaced by ?."""
+    return CONTROL_RE.sub("?", str(text))
+
+
+def short(text, width=NOTE_WIDTH):
+    text = clean(" ".join(str(text or "").split()))
+    return text if len(text) <= width else text[: width - 3] + "..."
+
+
+def state_of(item):
+    """The state, with protected once granted and protect asked while a request for it is pending."""
+    if item["protected"]:
+        return f"{item['state']}, protected"
+    if item["protect"] and item["state"] == "pending":
+        return f"{item['state']}, protect asked"
+    return item["state"]
+
+
+def span(start, end):
+    return "?" if start is None or end is None else fmt_dur(end - start)
+
+
+def iso(ts):
+    return datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def plural(n, word):
+    return f"{n} {word if n == 1 else word + 's'}"
+
+
+def table(header, rows, right=()):
+    """Aligned plain-text rows, columns in `right` right-aligned."""
+    cells = [[str(c) for c in r] for r in [header, *rows]]
+    widths = [max(len(r[i]) for r in cells) for i in range(len(header))]
+    out = []
+    for r in cells:
+        parts = [c.rjust(w) if i in right else c.ljust(w) for i, (c, w) in enumerate(zip(r, widths))]
+        out.append("  ".join(parts).rstrip())
+    return out
+
+
+def contexts(u):
+    parts = [
+        f"{label} {gb(u[key])}G"
+        for label, key in (("booking", "booking_mib"), ("claim", "claim_mib"), ("unreserved", "unreserved_mib"))
+        if u[key]
+    ]
+    jobs = sorted({int(p["job"]) for p in u["procs"] if p["job"] is not None})
+    if jobs:
+        parts.append("in job " + ",".join(str(j) for j in jobs))
+    return ", ".join(parts) or "-"
+
+
+def card_label(card):
+    """Block heading like GPU 1  NVIDIA GeForce RTX 2080 Ti."""
+    return f"GPU {card['index']}  {clean(card['name'] or '')}".rstrip()
+
+
+def card_name(card):
+    """In-sentence name like GPU 1 (NVIDIA GeForce RTX 2080 Ti)."""
+    return f"GPU {card['index']} ({clean(card['name'])})" if card["name"] else f"GPU {card['index']}"
+
+
+def card_of(state, job):
+    """Index of the card of a claim or booking, an unplaced one counting as card 0 on a one-card box."""
+    if job["card"] is None and len(state["cards"]) == 1:
+        return 0
+    return job["card"]
+
+
+def card_count(api, items):
+    """Cards on the box from the state, or enough for the cards items name while the state is unavailable."""
+    try:
+        return len(api.call("GET", "/state")["cards"])
+    except Failed:
+        return 1 + max((i["card"] or 0 for i in items), default=0)
+
+
+def card_cell(card):
+    return "-" if card is None else card
+
+
+def render_usage(state, card):
+    """Card header and memory by user."""
+    total, used = card["total_mib"], card["used_mib"]
+    share = used * 100 // total if total else 0
+    active = sum(1 for u in card["users"].values() if u["active"])
+    head = f"{used / 1024:.1f} of {total / 1024:.0f} GB used ({share}%) on {state['host']}"
+    lines = [
+        f"GPU {head}" if len(state["cards"]) == 1 else head,
+        f"pool {gb(card['pool_mib'])} GB for claims and bookings, {gb(card['unreserved_mib'])} GB "
+        f"unreserved, fair share {'up to ' if active > 1 else ''}{gb(card['fair_share_mib'])} GB"
+        + (f" each for {active} active users" if active > 1 else ""),
+    ]
+    if card["pressure"]:
+        lines.append("under pressure: users over their fair share of the unreserved memory lose processes")
+    users = sorted(((n, u) for n, u in card["users"].items() if u["used_mib"]), key=lambda kv: -kv[1]["used_mib"])
+    if not users and not card["system_mib"]:
+        return lines + ["nobody is using it"]
+    lines += ["", f"{'USER':<14}{'MEMORY':>10}  {'PROCS':>5}  CONTEXT"]
+    for name, u in users:
+        ctx = contexts(u)
+        if u["victim"]:
+            ctx += ", over fair share"
+        lines.append(f"{clean(name):<14}{u['used_mib'] / 1024:>8.1f}G  {len(u['procs']):>5}  {ctx}")
+    if card["system_mib"]:
+        lines.append(f"{'(system)':<14}{card['system_mib'] / 1024:>8.1f}G  {'':>5}  system users and unknown owners")
+    return lines
+
+
+def render_you(state, card, now):
+    """The caller's use, allowance and any deadline against them on card."""
+    name = state["me"]["user"]
+    u = card["users"].get(name)
+    shown = clean(name)
+    fair = u["fair_share_mib"] if u else card["fair_share_mib"]
+    if u and u["used_mib"]:
+        lines = [
+            f"you ({shown}): {gb(u['used_mib'])} GB in use, {gb(u['unreserved_mib'])} GB of it outside "
+            f"claims and bookings, where your fair share is {gb(fair)} GB. "
+            f"Allowance in all {gb(u['allowance_mib'])} GB"
+        ]
+    else:
+        lines = [f"you ({shown}): nothing on the card, fair share {gb(fair)} GB outside claims and bookings"]
+    victim = u["victim"] if u else None
+    if victim:
+        over = u["unreserved_mib"] - fair
+        lines.append(
+            f"  {gb(over)} GB over your share ({clean(victim['reason'])}): free it by "
+            f"{fmt_at(victim['deadline'], now)}, or processes outside claims and bookings "
+            "get killed, largest first"
+        )
+    for k in state["pending_kills"]:
+        if k["user"] == name and k["card"] == card["index"]:
+            lines.append(f"  pid {k['pid']} ({gb(k['mib'])} GB) gets SIGTERM {fmt_at(k['term_at'], now)}")
+    return lines
+
+
+def render_cards(state, now):
+    """Usage and the caller's lines per card, one headed block per card when there are several."""
+    cards = state["cards"]
+    if len(cards) == 1:
+        return [*render_usage(state, cards[0]), "", *render_you(state, cards[0], now)]
+    lines = []
+    for card in cards:
+        lines += ["", card_label(card), *render_usage(state, card), "", *render_you(state, card, now)]
+    return lines[1:]
+
+
+def render_running(state, now):
+    """Running claims and bookings with grant, request and state."""
+    rows = []
+    for c in state["claims"]:
+        st = c["state"]
+        if st == "waiting" and c["active_at"]:
+            st = f"waiting, active by {time.strftime('%H:%M', time.localtime(c['active_at']))}"
+        rows.append(
+            [
+                c["id"],
+                "claim",
+                clean(c["user"]),
+                f"{gb(c['grant_mib'])} / {gb(c['request_mib'])}",
+                st,
+                fmt_at(c["end"], now),
+            ]
+        )
+    for b in state["bookings"]:
+        if b["state"] != "running":
+            continue
+        held = gb(b["guarantee_mib"]) if "guarantee_mib" in b else gbf(b["shards"])
+        rows.append(
+            [
+                b["id"],
+                "booking",
+                clean(b["user"]),
+                f"{held} / {gbf(b['shards'])}",
+                "active" if b["active"] else "starting",
+                fmt_at(b["end"], now),
+            ]
+        )
+    if not rows:
+        return ["running claims and bookings: none"]
+    return [
+        "running claims and bookings",
+        *table(["ID", "KIND", "USER", "GB GRANT / REQUEST", "STATE", "ENDS"], rows, right={0, 3}),
+    ]
+
+
+def render_next(items, limit=NEXT_BOOKINGS):
+    """The next upcoming or pending bookings in start order."""
+    upcoming = sorted(
+        (i for i in items if i["kind"] == "booking" and i["state"] in ("pending", "approved")),
+        key=lambda i: i["start"] or 0,
+    )[:limit]
+    if not upcoming:
+        return ["next bookings: none"]
+    rows = [
+        [
+            i["id"],
+            clean(i["user"]),
+            gbf(i["request_gb"]),
+            state_of(i),
+            fmt_time(i["start"]),
+            span(i["start"], i["end"]),
+            short(i["note"]),
+        ]
+        for i in upcoming
+    ]
+    return ["next bookings", *table(["ID", "USER", "GB", "STATE", "FROM", "FOR", "NOTE"], rows, right={0, 2})]
+
+
+def render_bookings(items, cards=1):
+    """Every claim and booking, running first, then by start, with a CARD column when there are several cards."""
+    if not items:
+        return ["no claims or bookings, running or upcoming"]
+    running = ("running", "waiting", "active")
+    ordered = sorted(items, key=lambda i: (i["state"] not in running, i["start"] or 0, i["id"]))
+    rows = []
+    for i in ordered:
+        amount = gbf(i["request_gb"])
+        if i["grant_gb"] is not None:
+            amount = f"{gbf(i['grant_gb'])} / {amount}"
+        user = f"{clean(i['user'])} (you)" if i["mine"] else clean(i["user"])
+        cmd = "batch job" if i["has_command"] else ""
+        note = short(i["note"])
+        protect = short(f"protect: {i['protect']}") if i["protect"] and i["state"] == "pending" else ""
+        row = [
+            i["id"],
+            i["kind"],
+            user,
+            amount,
+            state_of(i),
+            fmt_time(i["start"]),
+            fmt_time(i["end"]),
+            "  ".join(x for x in (cmd, note, protect) if x),
+        ]
+        rows.append(row[:4] + [card_cell(i["card"])] + row[4:] if cards > 1 else row)
+    header = ["ID", "KIND", "USER", "GB", "STATE", "FROM", "UNTIL", "NOTE"]
+    if cards > 1:
+        return table(header[:4] + ["CARD"] + header[4:], rows, right={0, 3, 4})
+    return table(header, rows, right={0, 3})
+
+
+def render_history(data, cards=1):
+    """Past claims and bookings, then GB-hours per user, with a CARD column when there are several cards."""
+    items = data["items"]
+    if not items:
+        lines = ["no claims or bookings in that time"]
+    else:
+        rows = []
+        for r in sorted(items, key=lambda r: r["start"] or r["submitted"] or 0):
+            row = [
+                r["job_id"],
+                r["kind"],
+                clean(r["user"]),
+                gb(r["request_mib"]),
+                state_of(r),
+                fmt_time(r["start"]),
+                span(r["start"], r["end"]),
+                pct(r["usage_pct"]),
+                pct(r["idle_pct"]),
+                pct(r["sm_idle_pct"]),
+                short(r["note"]),
+            ]
+            rows.append(row[:4] + [card_cell(r["card"])] + row[4:] if cards > 1 else row)
+        header = ["ID", "KIND", "USER", "GB", "STATE", "START", "LENGTH", "USAGE", "IDLE", "SM IDLE", "NOTE"]
+        if cards > 1:
+            lines = table(header[:4] + ["CARD"] + header[4:], rows, right={0, 3, 4, 8, 9, 10})
+        else:
+            lines = table(header, rows, right={0, 3, 7, 8, 9})
+    totals = data["totals"]
+    if totals:
+        rows = [
+            [
+                clean(t["user"]),
+                t["claims"],
+                f"{t['booked_gb_hours']:.1f}",
+                f"{t['idle_gb_hours']:.1f}",
+                f"{t['unreserved_gb_hours']:.1f}",
+            ]
+            for t in totals
+        ]
+        lines += [
+            "",
+            *table(["USER", "CLAIMS", "BOOKED GB-H", "IDLE GB-H", "UNRESERVED GB-H"], rows, right={1, 2, 3, 4}),
+        ]
+    return lines
+
+
+def describe(item):
+    """One line for an API Item."""
+    amount = f"{gbf(item['request_gb'])} GB"
+    if item["grant_gb"] is not None and item["grant_gb"] != item["request_gb"]:
+        amount += f" ({gbf(item['grant_gb'])} GB granted now)"
+    when = f"from {fmt_time(item['start'])} until {fmt_time(item['end'])} ({span(item['start'], item['end'])})"
+    return f"{item['kind']} {item['id']} ({clean(item['user'])}): {amount} {when}, {state_of(item)}"
+
+
+def window(now):
+    return {"from": int(now), "to": int(now + WINDOW_S)}
+
+
+def dashboard_url(state):
+    return state.get("dashboard_url") or f"http://{state['host']}:{DASHBOARD_PORT}/"
+
+
+def find_job(state, job_id):
+    for c in state["claims"]:
+        if c["id"] == job_id:
+            return "claim", c
+    for b in state["bookings"]:
+        if b["id"] == job_id and b["state"] == "running":
+            return "booking", b
+    return None, None
+
+
+def find_item(api, job_id):
+    for i in api.call("GET", "/bookings", **window(time.time()))["items"]:
+        if i["id"] == job_id:
+            return i
+    return None
+
+
+def staleness(state):
+    """How old the watchdog data in state is, like "95 s old", None while it is fresh."""
+    age = int(time.time() - state["ts"])
+    if age > STALE_S:
+        return f"{age} s old"
+    return "stale" if state.get("stale") else None
+
+
+def job_status(api, job_id):
+    """(True, line, state) once job_id is active, (False, line, state) before, (None, None, None) if not listed."""
+    state = api.call("GET", "/state")
+    item = find_item(api, job_id)
+    if item is None or item["state"] in ENDED:
+        return None, None, None
+    if staleness(state):
+        return False, f"watchdog data is stale or more than {STALE_S} s old, waiting for the watchdog", state
+    kind, job = find_job(state, job_id)
+    if kind == "claim":
+        if job["state"] == "active":
+            return True, f"claim {job_id} is active: {gb(job['grant_mib'])} GB granted", state
+        line = (
+            f"claim {job_id} is waiting: {gb(job['grant_mib'])} of {gb(job['request_mib'])} GB "
+            "granted, users over their share are freeing memory"
+        )
+        if job["active_at"]:
+            line += f", active by {fmt_time(job['active_at'])} at the latest"
+        return False, line, state
+    if kind == "booking":
+        if job["active"]:
+            return True, f"booking {job_id} is active: {gbf(job['shards'])} GB guaranteed", state
+        return False, f"booking {job_id} is starting, users over their share are freeing memory", state
+    return False, f"{item['kind']} {job_id} is {item['state']}, starts {fmt_time(item['start'])}", state
+
+
+def wait_for(api, job_id, out, grace_until=0.0):
+    """Poll until job_id is active and return the state then, or None once it is gone, riding out API outages."""
+    last, missing = None, 0
+    while True:
+        try:
+            active, status, state = job_status(api, job_id)
+        except Down as e:
+            active, status = False, f"the dashboard service does not answer ({e}), still waiting"
+        except Failed as e:
+            if e.status not in TRANSIENT:
+                raise
+            active, status = False, f"the dashboard service failed ({clean(e)}), still waiting"
+        else:
+            if active is None:
+                missing += 1
+                if missing >= 2 and time.time() >= grace_until:
+                    print(
+                        f"job {job_id} is gone (cancelled, ended, or never existed), "
+                        f"{CLI} bookings lists the current ones",
+                        file=out,
+                        flush=True,
+                    )
+                    return None
+                status = f"job {job_id} is not listed yet"
+            else:
+                missing = 0
+        if active:
+            print(status, file=out, flush=True)
+            return state
+        if status != last:
+            print(status, file=out, flush=True)
+            last = status
+        time.sleep(POLL_S)
+
+
+def child_env(state, job_id, cmd, out):
+    """The environment for cmd under job_id, CUDA_VISIBLE_DEVICES naming its card when the box has several."""
+    env = dict(os.environ)
+    cards = state["cards"]
+    if len(cards) == 1:
+        return env
+    kind, job = find_job(state, job_id)
+    card = card_of(state, job)
+    if card is None:
+        print(
+            f"{kind} {job_id} is not placed on a card yet, {cmd[0]} runs with CUDA_VISIBLE_DEVICES as it is",
+            file=out,
+            flush=True,
+        )
+        return env
+    uuid = cards[card]["uuid"]
+    if uuid is None:
+        print(
+            f"{kind} {job_id} is on {card_name(cards[card])}, which has no known device id, {cmd[0]} runs "
+            "with CUDA_VISIBLE_DEVICES as it is",
+            file=out,
+            flush=True,
+        )
+        return env
+    print(
+        f"{kind} {job_id} is on {card_name(cards[card])}, {cmd[0]} runs with CUDA_VISIBLE_DEVICES={uuid}",
+        file=out,
+        flush=True,
+    )
+    env["CUDA_VISIBLE_DEVICES"] = uuid
+    return env
+
+
+def run_child(cmd, env):
+    """Run cmd here with env, forward SIGINT/SIGTERM/SIGHUP sent by a process, return its exit status."""
+    sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD}
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+    try:
+        try:
+            child = subprocess.Popen(cmd, env=env, preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_SETMASK, old))
+        except OSError as e:
+            print(f"{CLI} claim: cannot run {cmd[0]}: {reason(e)}", file=sys.stderr)
+            return 127
+        while child.poll() is None:
+            info = signal.sigwaitinfo(sigs)
+            if info.si_signo != signal.SIGCHLD and info.si_pid:
+                child.send_signal(info.si_signo)
+        rc = child.returncode
+        return rc if rc >= 0 else 128 - rc
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
+def exit_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
+
+
+def cancel_quietly(api, job_id):
+    try:
+        api.call("DELETE", f"/claims/{job_id}")
+        msg = f"claim {job_id} cancelled"
+    except Failed as e:
+        msg = f"claim {job_id} not cancelled: {e}"
+    except Down as e:
+        msg = (
+            f"claim {job_id} not cancelled, the dashboard service is not running ({e}). "
+            f"Run {CLI} cancel {job_id} once it is back."
+        )
+    try:
+        print(msg, file=sys.stderr)
+    except OSError:
+        pass
+
+
+def job_body(args, cmd, batch, now):
+    body = {"gb": args.gb, "for": args.duration}
+    if args.start:
+        body["from"] = iso(parse_when(args.start, now))
+    if batch:
+        body["command"] = cmd
+        body["cwd"] = os.getcwd()
+        if args.cpus:
+            body["cpus"] = args.cpus
+        if args.mem:
+            body["mem_gb"] = args.mem
+    return body
+
+
+def whole(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def plan_numbers(plan):
+    """(gb, minutes, begin_s) of a plan answer, the only values taken from the API."""
+    if (
+        not isinstance(plan, dict)
+        or set(plan) != {"gb", "minutes", "begin_s"}
+        or not whole(plan["gb"])
+        or not whole(plan["minutes"])
+        or not (plan["begin_s"] is None or whole(plan["begin_s"]))
+    ):
+        raise Failed(0, "the API answered an invalid plan, nothing was submitted")
+    return plan["gb"], plan["minutes"], plan["begin_s"]
+
+
+def sbatch_argv(home, kind, gb, minutes, begin=None, command=None, cwd=None, cpus=None, mem_gb=None, cli="dibs"):
+    """The sbatch command line for a claim or booking."""
+    argv = [
+        os.environ.get("DIBS_SBATCH") or SBATCH,
+        "--parsable",
+        "-p",
+        PARTITION[kind],
+        "-J",
+        JOB_NAME[kind],
+        f"--comment=gpu:{gb}" if kind == "claim" else f"--gres=shard:{gb}",
+        f"--time={minutes}",
+    ]
+    if begin:
+        argv.append(f"--begin={begin}")
+    if not command:
+        return argv + [
+            "--cpus-per-task=1",
+            "--mem=100M",
+            "--output=/dev/null",
+            "--export=NONE",
+            "--wrap=exec sleep infinity",
+        ]
+    argv.append(f"--cpus-per-task={cpus or 4}")
+    if mem_gb:
+        argv.append(f"--mem={mem_gb}G")
+    inner = f"exec {cli} wait --exec $SLURM_JOB_ID -- " + shlex.join(command)
+    return argv + [
+        f"--chdir={cwd or home}",
+        f"--output={home}/{cli}-%j.log",
+        "--export=NONE",
+        "--wrap=exec bash -lc " + shlex.quote(inner),
+    ]
+
+
+@contextlib.contextmanager
+def deferred_signals():
+    """Hold SIGINT, SIGTERM and SIGHUP until the block ends, then deliver the first one."""
+    sigs = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    got = []
+    old = {s: signal.signal(s, lambda signum, frame: got.append(signum)) for s in sigs}
+    try:
+        yield
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
+        if got:
+            signal.raise_signal(got[0])
+
+
+def sbatch(api, kind, body):
+    """Have the API plan the job, submit it with sbatch as the caller, return the job id."""
+    size, minutes, begin_s = plan_numbers(api.call("POST", f"/{kind}s", dict(body, plan=True)))
+    if kind == "claim" and minutes * 60 < parse_dur(body["for"]):
+        print(
+            f"note: your claims run at most {fmt_dur(minutes * 60)} right now, --for {body['for']} was cut to that",
+            file=sys.stderr,
+        )
+    argv = sbatch_argv(
+        pwd.getpwuid(os.getuid()).pw_dir,
+        kind,
+        size,
+        minutes,
+        f"now+{begin_s}" if begin_s else None,
+        body.get("command"),
+        body.get("cwd"),
+        body.get("cpus"),
+        body.get("mem_gb"),
+        CLI,
+    )
+    try:
+        proc = subprocess.run(
+            argv,
+            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            check=False,
+            start_new_session=True,
+            timeout=SBATCH_TIMEOUT_S,
+        )
+    except subprocess.TimeoutExpired:
+        raise Failed(
+            0, f"sbatch did not answer in {SBATCH_TIMEOUT_S} s, {CLI} bookings shows whether a job was submitted"
+        ) from None
+    except OSError as e:
+        raise Failed(0, f"cannot run {argv[0]}: {reason(e)}, nothing was submitted") from None
+    out = proc.stdout.strip()
+    if proc.returncode != 0:
+        raise Failed(0, f"{argv[0]} failed with status {proc.returncode}, nothing was submitted")
+    first = out.split(";")[0]
+    if not first.isdigit():
+        raise Failed(
+            0, f"{argv[0]} printed no job id ({clean(out)!r}), {CLI} bookings shows whether a job was submitted"
+        )
+    return int(first)
+
+
+def register(api, job_id, kind, note=None, command=None, protect=None):
+    """Record the submitted job with the API and return its Item."""
+    body = {"id": job_id, "kind": kind}
+    if note:
+        body["note"] = note
+    if protect:
+        body["protect"] = protect
+    if command:
+        body["command"] = command
+    try:
+        return api.call("POST", "/registrations", body)
+    except (Down, Failed) as e:
+        raise Unregistered(job_id, e) from None
+
+
+def run_claimed(api, args, cmd):
+    signal.signal(signal.SIGTERM, exit_on_signal)
+    signal.signal(signal.SIGHUP, exit_on_signal)
+    job_id = None
+    try:
+        with deferred_signals():
+            job_id = sbatch(api, "claim", job_body(args, cmd, False, time.time()))
+            try:
+                item = register(api, job_id, "claim")
+            except Unregistered as e:
+                print(f"{CLI} claim: job {job_id} was submitted but not registered: {e.cause}", file=sys.stderr)
+                return 1
+            print(describe(item), file=sys.stderr, flush=True)
+        state = wait_for(api, job_id, sys.stderr, grace_until=(item["start"] or 0) + 30)
+        if state is None:
+            return 1
+        return run_child(cmd, child_env(state, job_id, cmd, sys.stderr))
+    except KeyboardInterrupt:
+        return 130
+    except OSError:
+        return 129
+    finally:
+        if job_id is not None:
+            cancel_quietly(api, job_id)
+
+
+def render_maintenance(windows, now):
+    """One line per active or scheduled maintenance window."""
+    lines = []
+    for w in windows:
+        why = clean(w["reason"])
+        if w["state"] == "active":
+            lines.append(f"Maintenance now until {fmt_time(w['end'])}: {why}, logins are closed")
+        elif w["state"] == "scheduled":
+            lines.append(
+                f"Maintenance {fmt_time(w['start'])} to {fmt_time(w['end'])} ({fmt_rel(w['start'], now)}): {why}"
+            )
+    return lines
+
+
+def render_windows(windows):
+    """Table of maintenance windows."""
+    if not windows:
+        return ["no maintenance scheduled"]
+    rows = [
+        [
+            w["id"],
+            w["state"],
+            fmt_time(w["start"]),
+            fmt_time(w["end"]),
+            span(w["start"], w["end"]),
+            short(w["reason"], MAINT_REASON_WIDTH),
+            clean(w["actor"]),
+        ]
+        for w in windows
+    ]
+    return table(["ID", "STATE", "FROM", "UNTIL", "LENGTH", "REASON", "BY"], rows, right={0})
+
+
+def render_status(state, items, pending, now):
+    """The bare view: maintenance, cards, the caller, running jobs, next bookings and pending approvals."""
+    maint = render_maintenance(state.get("maintenance", []), now)
+    lines = [
+        *maint,
+        *([""] if maint else []),
+        *render_cards(state, now),
+        f"claim limit: {fmt_dur(state['me']['claim_max_s'])} right now",
+        "",
+        *render_running(state, now),
+        "",
+        *render_next(items),
+    ]
+    if pending:
+        lines += [
+            "",
+            f"{plural(pending, 'booking')} {'waits' if pending == 1 else 'wait'} for your approval: "
+            f"{CLI} bookings lists them, {CLI} approve ID or deny ID REASON decides",
+        ]
+    return lines + ["", f"dashboard {dashboard_url(state)}   all verbs: {CLI} --help"]
+
+
+def cmd_status(api, args, cmd):
+    now = time.time()
+    state = api.call("GET", "/state")
+    items = api.call("GET", "/bookings", **window(now))["items"]
+    age = staleness(state)
+    lines = [f"card data is {age}, the watchdog may be down"] if age else []
+    pending = len(api.call("GET", "/admin/pending")["items"]) if state["me"]["admin"] else 0
+    lines += render_status(state, items, pending, now)
+    print("\n".join(lines))
+    return 0
+
+
+def placement(api, item, booking):
+    """Lines naming the card of a submitted item and its export line when the box has several cards."""
+    try:
+        state = api.call("GET", "/state")
+    except (Down, Failed):
+        return [f"{CLI} env {item['id']} prints CUDA_VISIBLE_DEVICES for it once it runs"]
+    cards = state["cards"]
+    if len(cards) == 1:
+        return []
+    card = item["card"]
+    if card is None:
+        return [f"card: not placed yet, {CLI} env {item['id']} prints CUDA_VISIBLE_DEVICES once it is"]
+    moves = ", proposed, approval may move it to another card" if booking else ""
+    uuid = cards[card]["uuid"]
+    if uuid is None:
+        return [
+            f"card: {card_name(cards[card])}{moves}. It has no known device id, CUDA_VISIBLE_DEVICES is left as it is"
+        ]
+    return [f"card: {card_name(cards[card])}{moves}", f"export CUDA_VISIBLE_DEVICES={uuid}"]
+
+
+def cmd_claim(api, args, cmd):
+    if cmd and not args.detach:
+        return run_claimed(api, args, cmd)
+    with deferred_signals():
+        job_id = sbatch(api, "claim", job_body(args, cmd, bool(cmd), time.time()))
+        item = register(api, job_id, "claim", command=cmd)
+        print(describe(item), flush=True)
+    for line in placement(api, item, False):
+        print(line)
+    if cmd:
+        print(f"the command runs as a batch job once the grant is active, output in ~/{CLI}-{job_id}.log")
+    print(f"next: {CLI} wait {job_id} blocks until the grant is active, {CLI} cancel {job_id} ends it early")
+    return 0
+
+
+def ask_note():
+    try:
+        return input("note for the admins, what is the booking for: ").strip()
+    except EOFError:
+        return ""
+
+
+def cmd_book(api, args, cmd):
+    note = args.note if args.note is not None else ask_note()
+    if not note:
+        print(f"{CLI} book: a booking needs a note, nothing was booked", file=sys.stderr)
+        return 2
+    now = time.time()
+    start = parse_when(args.start, now)
+    if start - now < LEAD_S:
+        print(
+            f"note: {fmt_time(start)} is less than 24 h ahead. Booking 24 h ahead is recommended, "
+            "approval may not come in time."
+        )
+    body = job_body(args, cmd, bool(cmd), now)
+    body["note"] = note
+    if args.protect:
+        body["protect"] = args.protect
+    with deferred_signals():
+        job_id = sbatch(api, "booking", body)
+        item = register(api, job_id, "booking", note=note, command=cmd, protect=args.protect)
+        print(describe(item), flush=True)
+    for line in placement(api, item, True):
+        print(line)
+    if cmd:
+        print(f"the command runs as a batch job when the booking starts, output in ~/{CLI}-{job_id}.log")
+    if args.protect:
+        print("protection from VRAM slashing is asked for, the admin who approves decides on it")
+    print(
+        f"next: an admin approves or denies it and you get mail. {CLI} bookings shows it, "
+        f"{CLI} cancel {job_id} withdraws it"
+    )
+    return 0
+
+
+def cmd_bookings(api, args, cmd):
+    items = api.call("GET", "/bookings", **window(time.time()))["items"]
+    print("\n".join(render_bookings(items, card_count(api, items))))
+    return 0
+
+
+def cmd_cancel(api, args, cmd):
+    kind = "claim"
+    try:
+        res = api.call("DELETE", f"/claims/{args.id}")
+    except Failed as e:
+        if e.status != 404:
+            raise
+        kind = "booking"
+        res = api.call("DELETE", f"/bookings/{args.id}")
+    print(f"{kind} {res['id']} {res['state']}")
+    return 0
+
+
+def cmd_modify(api, args, cmd):
+    body = {k: v for k, v in (("gb", args.gb), ("for", args.duration)) if v is not None}
+    try:
+        item = api.call("POST", f"/claims/{args.id}", body)
+    except Failed as e:
+        if e.status != 404:
+            raise
+        item = api.call("POST", f"/bookings/{args.id}", body)
+    print(f"modified {describe(item)}")
+    return 0
+
+
+def cmd_history(api, args, cmd):
+    data = api.call("GET", "/history", user=args.user, since=args.since)
+    print("\n".join(render_history(data, card_count(api, data["items"]))))
+    return 0
+
+
+def cmd_wait(api, args, cmd):
+    state = wait_for(api, args.id, sys.stdout)
+    if state is None:
+        return 1
+    if not cmd:
+        return 0
+    env = child_env(state, args.id, cmd, sys.stdout)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    try:
+        os.execvpe(cmd[0], cmd, env)
+    except OSError as e:
+        print(f"{CLI} wait: cannot run {cmd[0]}: {reason(e)}", file=sys.stderr)
+        return 127
+
+
+def cmd_env(api, args, cmd):
+    state = api.call("GET", "/state")
+    if args.id is None:
+        me = state["me"]["user"]
+        jobs = [("claim", c) for c in state["claims"] if c["user"] == me]
+        jobs += [("booking", b) for b in state["bookings"] if b["user"] == me and b["state"] == "running"]
+        if not jobs:
+            print(
+                f"{CLI} env: you have no running claims or bookings, {CLI} claim or book gets one, "
+                f"{CLI} bookings lists upcoming ones",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        kind, job = find_job(state, args.id)
+        if job is None:
+            print(
+                f"{CLI} env: job {args.id} is not running (pending, upcoming, ended, or never existed), "
+                f"{CLI} bookings lists the ids",
+                file=sys.stderr,
+            )
+            return 1
+        jobs = [(kind, job)]
+    uuids = []
+    for kind, job in jobs:
+        card = card_of(state, job)
+        if card is None:
+            print(
+                f"{CLI} env: {kind} {job['id']} is not placed on a card yet, try again in a few seconds",
+                file=sys.stderr,
+            )
+        elif state["cards"][card]["uuid"] is None:
+            print(
+                f"{CLI} env: {kind} {job['id']} is on {card_name(state['cards'][card])}, which has no known device id",
+                file=sys.stderr,
+            )
+        elif state["cards"][card]["uuid"] not in uuids:
+            uuids.append(state["cards"][card]["uuid"])
+    if not uuids:
+        print(f"{CLI} env: nothing to print, leave CUDA_VISIBLE_DEVICES as it is", file=sys.stderr)
+        return 1
+    print(f"export CUDA_VISIBLE_DEVICES={','.join(uuids)}")
+    return 0
+
+
+def cmd_approve(api, args, cmd):
+    body = {"reason": args.reason} if args.reason else {}
+    item = api.call("POST", f"/admin/bookings/{args.id}/approve", body)
+    print(f"approved {describe(item)}")
+    print("the requester gets mail")
+    return 0
+
+
+def cmd_protected(api, args, cmd):
+    body = {"protected": True}
+    if args.reason:
+        body["reason"] = args.reason
+    item = api.call("POST", f"/admin/bookings/{args.id}/approve", body)
+    print(f"approved {describe(item)}")
+    print("the requester gets mail saying it is protected from VRAM slashing")
+    return 0
+
+
+def cmd_deny(api, args, cmd):
+    api.call("POST", f"/admin/bookings/{args.id}/deny", {"reason": " ".join(args.reason)})
+    print(f"booking {args.id} denied, the requester gets mail with the reason")
+    return 0
+
+
+def window_text(w):
+    """One line for a maintenance window."""
+    head = "maintenance" if w["id"] is None else f"maintenance {w['id']}"
+    return (
+        f"{head} from {fmt_time(w['start'])} until {fmt_time(w['end'])} ({span(w['start'], w['end'])}): "
+        f"{clean(w['reason'])}"
+    )
+
+
+def conflict_text(c, window, planned):
+    """One line for a claim or booking a maintenance window runs into and what happens to it."""
+    action = {"trim": f"trimmed to end before {fmt_time(window['start'])}", "cancel": "cancelled", "deny": "denied"}[
+        c["action"]
+    ]
+    return (
+        f"  {c['kind']} {c['id']} ({clean(c['user'])}): {gbf(c['request_gb'])} GB from {fmt_time(c['start'])} "
+        f"until {fmt_time(c['end'])} ({span(c['start'], c['end'])}), {'would be ' if planned else ''}{action}"
+    )
+
+
+def maint_submit(api, args, url, body, verb, repeat):
+    """Plan a window change, then apply it, refusing while conflicts are left unresolved."""
+    plan = api.call("POST", url, dict(body, plan=True))
+    window, conflicts = plan["window"], plan["conflicts"]
+    if conflicts and not args.cancel_overlapping:
+        print(f"{CLI} maint: {window_text(window)} would run into these claims and bookings:", file=sys.stderr)
+        for c in conflicts:
+            print(conflict_text(c, window, True), file=sys.stderr)
+        print(
+            "nothing was changed, repeat with --cancel-overlapping to apply the actions above:\n  "
+            + shlex.join([*repeat, "--cancel-overlapping"]),
+            file=sys.stderr,
+        )
+        return 1
+    res = api.call("POST", url, dict(body, cancel_overlapping=True) if args.cancel_overlapping else body)
+    window = res["window"]
+    print(f"{verb} {window_text(window)}")
+    for c in res["conflicts"]:
+        print(conflict_text(c, window, False))
+    failed = res.get("failed") or []
+    for f in failed:
+        print(
+            f"{CLI} maint: {f['kind']} {f['id']} ({clean(f['user'])}) was NOT resolved: {clean(f['error'])}",
+            file=sys.stderr,
+        )
+    if failed:
+        print(f"the window stands, resolve those by hand: {CLI} cancel ID", file=sys.stderr)
+        return 1
+    if window["state"] == "active":
+        print(f"logins are closed now, {CLI} maint end {window['id']} ends it early")
+    else:
+        print(
+            f"next: {CLI} maint lists the windows, {CLI} maint change {window['id']} or cancel "
+            f"{window['id']} corrects it"
+        )
+    return 0
+
+
+def maint_list(api, args):
+    print("\n".join(render_windows(api.call("GET", "/maintenance")["windows"])))
+    return 0
+
+
+def maint_add(api, args):
+    now = time.time()
+    reason = " ".join(args.reason)
+    start = "now" if args.start.strip() == "now" else iso(parse_when(args.start, now))
+    body = {"from": start, "for": args.duration, "reason": reason}
+    repeat = [CLI, "maint", "add", args.start, args.duration, *args.reason]
+    return maint_submit(api, args, "/admin/maintenance", body, "scheduled", repeat)
+
+
+def maint_change(api, args):
+    body, repeat = {}, [CLI, "maint", "change", str(args.id)]
+    if args.start is not None:
+        body["from"] = "now" if args.start.strip() == "now" else iso(parse_when(args.start, time.time()))
+        repeat += ["--from", args.start]
+    if args.duration is not None:
+        body["for"] = args.duration
+        repeat += ["--for", args.duration]
+    if args.reason is not None:
+        body["reason"] = args.reason
+        repeat += ["--reason", args.reason]
+    return maint_submit(api, args, f"/admin/maintenance/{args.id}", body, "changed", repeat)
+
+
+def maint_cancel(api, args):
+    w = api.call("DELETE", f"/admin/maintenance/{args.id}", expect="scheduled")["window"]
+    print(f"cancelled {window_text(w)}")
+    return 0
+
+
+def maint_end(api, args):
+    w = api.call("DELETE", f"/admin/maintenance/{args.id}", expect="active")["window"]
+    print(f"ended maintenance {w['id']} at {fmt_time(w['end'])}, logins are open again")
+    return 0
+
+
+MAINT_ACTIONS = {
+    None: maint_list,
+    "list": maint_list,
+    "add": maint_add,
+    "change": maint_change,
+    "cancel": maint_cancel,
+    "end": maint_end,
+}
+
+
+def cmd_maint(api, args, cmd):
+    return MAINT_ACTIONS[vars(args).get("action")](api, args)
+
+
+VERBS = {
+    None: cmd_status,
+    "claim": cmd_claim,
+    "book": cmd_book,
+    "bookings": cmd_bookings,
+    "cancel": cmd_cancel,
+    "modify": cmd_modify,
+    "history": cmd_history,
+    "wait": cmd_wait,
+    "env": cmd_env,
+    "approve": cmd_approve,
+    "protected": cmd_protected,
+    "deny": cmd_deny,
+    "maint": cmd_maint,
+}
+
+
+class Parser(argparse.ArgumentParser):
+    """ArgumentParser whose help and errors print a hand-written text."""
+
+    def __init__(self, *a, text="", **kw):
+        super().__init__(*a, **kw)
+        self.text = text
+
+    def format_help(self):
+        return self.text
+
+    def format_usage(self):
+        return self.text
+
+    def error(self, message):
+        sys.stderr.write(f"{self.prog}: {message}\n\n{self.text}")
+        sys.exit(2)
+
+
+def typed(fn):
+    def check(text):
+        try:
+            return fn(text)
+        except ValueError as e:
+            raise argparse.ArgumentTypeError(str(e)) from None
+
+    return check
+
+
+def positive(what, example):
+    def conv(text):
+        if not text.isdigit() or int(text) < 1:
+            raise ValueError(f"{text!r} is not {what}, use a whole number from 1 up, like {example}")
+        return int(text)
+
+    return typed(conv)
+
+
+def checked(parse):
+    def conv(text):
+        parse(text)
+        return text
+
+    return typed(conv)
+
+
+def build():
+    """Top-level parser and one subparser per verb."""
+    top = Parser(prog=CLI, text=render(HELP, CLI))
+    top.add_argument("--api-socket", default=argparse.SUPPRESS)
+    top.add_argument("--version", action="version", version=f"dibs {VERSION}")
+    sub = top.add_subparsers(dest="verb", parser_class=Parser)
+    texts = {
+        "claim": CLAIM_HELP,
+        "book": BOOK_HELP,
+        "bookings": BOOKINGS_HELP,
+        "cancel": CANCEL_HELP,
+        "modify": MODIFY_HELP,
+        "history": HISTORY_HELP,
+        "wait": WAIT_HELP,
+        "env": ENV_HELP,
+        "approve": APPROVE_HELP,
+        "protected": PROTECTED_HELP,
+        "deny": DENY_HELP,
+    }
+    subs = {}
+    for name, text in texts.items():
+        p = sub.add_parser(name, text=render(text, CLI))
+        p.add_argument("--api-socket", default=argparse.SUPPRESS)
+        subs[name] = p
+    maint = sub.add_parser("maint", text=render(MAINT_HELP, CLI))
+    maint.add_argument("--api-socket", default=argparse.SUPPRESS)
+    subs["maint"] = maint
+    actions = maint.add_subparsers(dest="action", parser_class=Parser)
+    for name, text in {
+        "list": MAINT_LIST_HELP,
+        "add": MAINT_ADD_HELP,
+        "change": MAINT_CHANGE_HELP,
+        "cancel": MAINT_CANCEL_HELP,
+        "end": MAINT_END_HELP,
+    }.items():
+        p = actions.add_parser(name, text=render(text, CLI))
+        p.add_argument("--api-socket", default=argparse.SUPPRESS)
+        subs[f"maint {name}"] = p
+    gb_arg = positive("a number of GB", 40)
+    id_arg = positive("a job id", 123)
+    dur_arg = checked(parse_dur)
+    when_arg = checked(lambda s: parse_when(s, time.time()))
+    for name in ("claim", "book"):
+        p = subs[name]
+        p.add_argument("gb", metavar="GB", type=gb_arg)
+        p.add_argument("--for", dest="duration", metavar="DUR", required=True, type=dur_arg)
+        p.add_argument("--from", dest="start", metavar="WHEN", required=name == "book", type=when_arg)
+        p.add_argument("--cpus", metavar="N", type=positive("a CPU count", 8))
+        p.add_argument("--mem", metavar="GB", type=gb_arg)
+    subs["claim"].add_argument("--detach", action="store_true")
+    subs["book"].add_argument("--note", metavar="TEXT")
+    subs["book"].add_argument("--protect", metavar="TEXT")
+    for name in ("cancel", "modify", "wait", "approve", "protected", "deny"):
+        subs[name].add_argument("id", metavar="ID", type=id_arg)
+    subs["wait"].add_argument("--exec", dest="exec_cmd", action="store_true")
+    subs["env"].add_argument("id", metavar="ID", type=id_arg, nargs="?")
+    subs["modify"].add_argument("--gb", metavar="GB", type=gb_arg)
+    subs["modify"].add_argument("--for", dest="duration", metavar="DUR", type=dur_arg)
+    for name in ("approve", "protected"):
+        subs[name].add_argument("--reason", metavar="TEXT")
+    subs["deny"].add_argument("reason", metavar="REASON", nargs="+")
+    subs["history"].add_argument("--user", metavar="U")
+    subs["history"].add_argument("--since", metavar="DUR", type=dur_arg)
+    window_arg = positive("a window id", 3)
+    subs["maint add"].add_argument("start", metavar="WHEN", type=when_arg)
+    subs["maint add"].add_argument("duration", metavar="DUR", type=dur_arg)
+    subs["maint add"].add_argument("reason", metavar="REASON", nargs="+")
+    for name in ("change", "cancel", "end"):
+        subs[f"maint {name}"].add_argument("id", metavar="ID", type=window_arg)
+    subs["maint change"].add_argument("--from", dest="start", metavar="WHEN", type=when_arg)
+    subs["maint change"].add_argument("--for", dest="duration", metavar="DUR", type=dur_arg)
+    subs["maint change"].add_argument("--reason", metavar="TEXT")
+    for name in ("add", "change"):
+        subs[f"maint {name}"].add_argument("--cancel-overlapping", action="store_true")
+    return top, subs
+
+
+def parse(argv, interactive=None):
+    """Namespace and the command after --, or exit 2 with the verb's help."""
+    argv = list(argv)
+    cmd, sep = [], "--" in argv
+    if sep:
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1 :]
+    top, subs = build()
+    args, extra = top.parse_known_args(argv)
+    action = vars(args).get("action")
+    p = subs[" ".join(filter(None, (args.verb, action)))] if args.verb else top
+    if extra:
+        hint = " (a command goes after --)" if args.verb in ("claim", "book") else ""
+        p.error(f"unrecognized arguments: {' '.join(extra)}{hint}")
+    if args.verb == "wait" and (args.exec_cmd or sep):
+        if not args.exec_cmd:
+            p.error(f"a command after -- needs --exec, like {CLI} wait --exec ID -- CMD")
+        if not sep:
+            p.error("--exec needs a command after --")
+        if not cmd:
+            p.error("-- must be followed by a command")
+        return args, cmd
+    if args.verb not in ("claim", "book"):
+        if sep:
+            p.error("takes no command after --")
+        if args.verb == "modify" and args.gb is None and args.duration is None:
+            p.error("give --gb, --for or both")
+        if args.verb == "maint":
+            check_maint(args, p)
+        return args, cmd
+    if sep and not cmd:
+        p.error("-- must be followed by a command")
+    if args.verb == "claim" and args.detach and not cmd:
+        p.error("--detach needs a command after --")
+    batch = bool(cmd) and (args.verb == "book" or args.detach)
+    if (args.cpus or args.mem) and not batch:
+        p.error("--cpus and --mem size a batch job, they need a command after -- (and --detach for a claim)")
+    if args.verb == "book":
+        if args.note is not None and not args.note.strip():
+            p.error("--note must say what the booking is for")
+        if args.protect is not None and not args.protect.strip():
+            p.error('--protect must say why the booking needs protection, like "ramps up after loading data"')
+        tty = sys.stdin.isatty() if interactive is None else interactive
+        if args.note is None and not tty:
+            p.error("--note is required when not on a terminal")
+    return args, cmd
+
+
+def check_maint(args, p):
+    """Exit 2 with the verb's help when a maint add or change gives no usable text."""
+    if args.action == "add" and not " ".join(args.reason).strip():
+        p.error('REASON must say why the box is closed, like "driver update"')
+    if args.action == "change":
+        if args.start is None and args.duration is None and args.reason is None:
+            p.error(
+                "give --from, --for, --reason or several, a scheduled window changes all three, "
+                "an active one only --for and --reason"
+            )
+        if args.reason is not None and not args.reason.strip():
+            p.error('--reason must say why the box is closed, like "driver update"')
+
+
+def client_conf():
+    """The settings of $DIBS_CLIENT_CONF or /etc/dibs/client.json, empty when the file is missing."""
+    path = os.environ.get("DIBS_CLIENT_CONF") or CLIENT_CONF
+    try:
+        with open(path) as f:
+            conf = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise ValueError(f"cannot read {path}: {reason(e)}") from None
+    if not isinstance(conf, dict) or not isinstance(conf.get("socket", ""), str) or not whole(conf.get("port", 1)):
+        raise ValueError(f"{path} must be a JSON object with an optional string socket and whole number port")
+    return conf
+
+
+def socket_path(args, conf):
+    return vars(args).get("api_socket") or os.environ.get("DIBS_SOCKET") or conf.get("socket") or SOCKET
+
+
+def main(argv=None, cli=None):
+    global CLI, DASHBOARD_PORT
+    if cli:
+        CLI = cli
+    args, cmd = parse(sys.argv[1:] if argv is None else argv)
+    try:
+        conf = client_conf()
+    except ValueError as e:
+        print(f"{CLI}: {e}", file=sys.stderr)
+        return 1
+    DASHBOARD_PORT = conf.get("port", DASHBOARD_PORT)
+    api = Api(socket_path(args, conf))
+    try:
+        return VERBS[args.verb](api, args, cmd)
+    except Down as e:
+        print(f"the dashboard service is not running ({e})", file=sys.stderr)
+        print(f"{CLI} and the dashboard need it, tell an admin", file=sys.stderr)
+        return 1
+    except Failed as e:
+        print(f"{CLI} {args.verb}: {clean(e)}" if args.verb else f"{CLI}: {clean(e)}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(cli=os.path.basename(sys.argv[0])))

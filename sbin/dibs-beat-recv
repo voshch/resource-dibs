@@ -1,0 +1,27 @@
+#!/bin/sh
+# dibs-beat-recv HOST: record a heartbeat of HOST and print the ones after the cursor read from stdin.
+set -eu
+umask 077
+host=${1:?usage: dibs-beat-recv HOST}
+case $host in
+  ''|.*|*[!A-Za-z0-9._-]*) echo "dibs-beat-recv: bad host name" >&2; exit 2 ;;
+esac
+dir=${DIBS_BEAT_DIR:-/var/lib/dibs-beat}
+log=$dir/$host.log
+keep=200000
+send=2000
+
+cursor=0
+IFS= read -r cursor || :
+case $cursor in
+  ''|*[!0-9]*|??????????????????*) cursor=0 ;;
+esac
+
+exec 9>>"$log.lock"
+flock 9
+date +%s >> "$log"
+if [ "$(wc -l < "$log")" -gt "$keep" ]; then
+  tail -n "$keep" "$log" > "$log.tmp"
+  mv "$log.tmp" "$log"
+fi
+tail -n "$send" "$log" | awk -v c="$cursor" '$1 + 0 > c + 0'

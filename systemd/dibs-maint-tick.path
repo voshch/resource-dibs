@@ -1,0 +1,7 @@
+[Unit]
+Description=Maintenance windows file changed
+[Path]
+PathChanged=/var/lib/dibs/maintenance
+Unit=dibs-maint-tick.service
+[Install]
+WantedBy=multi-user.target

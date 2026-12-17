@@ -1,0 +1,13 @@
+{
+  "cards": [{"device": "/dev/nvidia0", "pool_mib": 22528}],
+  "claim_max_s": 10800,
+  "booking_max_s": 604800,
+  "groups": {"users": ["dibs-users"], "mesh": ["dibs-users"], "admins": ["dibs-admins"]},
+  "admin_users": [],
+  "dashboard_url": "http://localhost:8470/",
+  "allowed_hosts": ["localhost", "127.0.0.1", "[::1]"],
+  "disks": ["/"],
+  "cli_name": "dibs",
+  "tailscale": false,
+  "slurm": true
+}

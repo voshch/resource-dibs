@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Deliver dibs-dashboard's queued notices as root through the notify command, one run per notice.
+
+Reads only regular files owned by the dashboard user, at most 16 KiB each, and
+removes every entry after one attempt so a bad file never blocks the rest.
+Notices go only to admins and to members of the user groups given on the
+command line.
+"""
+
+import argparse
+import grp
+import json
+import os
+import pwd
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+OUTBOX = "/var/spool/dibs/outbox"
+SENT = "/var/lib/dibs-outbox/sent.json"
+PER_HOUR = 20
+MAX_BYTES = 16384
+MAX_TEXT = 8000
+MAX_SUBJECT = 200
+SUBJECT_BAD = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+NOTIFY_TIMEOUT = 120
+STDERR_MAX = 200
+
+
+def members(groups):
+    """Users in any of groups, as listed members or by primary gid."""
+    gids, names = set(), set()
+    for name in groups:
+        try:
+            g = grp.getgrnam(name)
+        except KeyError:
+            continue
+        gids.add(g.gr_gid)
+        names.update(g.gr_mem)
+    names.update(p.pw_name for p in pwd.getpwall() if p.pw_gid in gids)
+    return names
+
+
+def read_entry(dir_fd, name, uid):
+    """Bytes of a regular outbox file owned by uid, refusing links, devices and big files."""
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("not a regular file")
+        if st.st_uid != uid:
+            raise ValueError(f"owned by uid {st.st_uid}, not {uid}")
+        data = b""
+        while len(data) <= MAX_BYTES:
+            chunk = os.read(fd, MAX_BYTES + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(fd)
+    if len(data) > MAX_BYTES:
+        raise ValueError(f"larger than {MAX_BYTES} bytes")
+    return data
+
+
+def parse_message(data, recipients):
+    """(to, subject, text) of a notice, refused unless to is admins or a user of the groups."""
+    msg = json.loads(data)
+    if not isinstance(msg, dict):
+        raise ValueError("not a JSON object")
+    to, text, subject = msg.get("to"), msg.get("text"), msg.get("subject", "")
+    if not all(isinstance(v, str) for v in (to, text, subject)):
+        raise ValueError("to, text and subject must be strings")
+    if len(text) > MAX_TEXT or len(subject) > MAX_SUBJECT or SUBJECT_BAD.search(subject):
+        raise ValueError(f"text over {MAX_TEXT} or subject over {MAX_SUBJECT} characters or not one line")
+    if to != "admins" and to not in recipients:
+        raise ValueError(f"{to!r} is neither admins nor a user of the groups")
+    return to, subject, text
+
+
+def deliver(to, subject, text, notify_command):
+    """Run notify_command with the notice as one JSON object on stdin."""
+    if not notify_command:
+        print(f"notice to {to}: {subject}\n{text}", file=sys.stderr)
+        return
+    notice = {"to": to, "subject": subject, "text": text, "host": socket.gethostname().split(".")[0]}
+    r = subprocess.run(
+        [notify_command], input=json.dumps(notice), text=True, timeout=NOTIFY_TIMEOUT, check=False, capture_output=True
+    )
+    if r.returncode:
+        raise RuntimeError(f"notify command failed for {to}: {r.stderr.strip()[:STDERR_MAX]}")
+
+
+def remove(dir_fd, name):
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except IsADirectoryError:
+        try:
+            shutil.rmtree(name, dir_fd=dir_fd)
+        except (OSError, RecursionError) as e:
+            print(f"{name}: cannot remove: {e}", file=sys.stderr)
+    except OSError as e:
+        print(f"{name}: cannot remove: {e}", file=sys.stderr)
+
+
+def take(sent, to, now):
+    """Count a notice to to in sent, False once to had PER_HOUR in the last hour."""
+    recent = [t for t in sent.get(to, []) if now - 3600 < t <= now]
+    if len(recent) >= PER_HOUR:
+        sent[to] = recent
+        return False
+    sent[to] = recent + [now]
+    return True
+
+
+def load_sent(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_sent(path, sent, now):
+    keep = {k: [t for t in v if now - 3600 < t <= now] for k, v in sent.items()}
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump({k: v for k, v in keep.items() if v}, f)
+    os.replace(tmp, path)
+
+
+def drain(outbox, uid, recipients, notify_command, sent_path=SENT):
+    """Deliver and remove every outbox entry, returning (delivered, refused) counts."""
+    dir_fd = os.open(outbox, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    sent = load_sent(sent_path)
+    done = bad = 0
+    try:
+        for name in sorted(os.listdir(dir_fd)):
+            try:
+                to, subject, text = parse_message(read_entry(dir_fd, name, uid), recipients)
+                if not take(sent, to, time.time()):
+                    raise ValueError(f"{to} already got {PER_HOUR} notices this hour, dropped")
+                deliver(to, subject, text, notify_command)
+                done += 1
+            except Exception as e:
+                bad += 1
+                print(f"{name}: {e}", file=sys.stderr)
+            remove(dir_fd, name)
+    finally:
+        os.close(dir_fd)
+        save_sent(sent_path, sent, time.time())
+    return done, bad
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Deliver dibs-dashboard's queued notices.")
+    ap.add_argument("owner", help="user the dashboard runs as, the only accepted file owner")
+    ap.add_argument("groups", nargs="+", help="groups whose members may get notices")
+    ap.add_argument("--notify-command", default="", help="executable run once per notice, empty to only log them")
+    ap.add_argument("--outbox", default=OUTBOX)
+    ap.add_argument("--sent", default=SENT, help="file remembering the per-recipient hourly count")
+    args = ap.parse_args()
+    done, bad = drain(
+        args.outbox, pwd.getpwnam(args.owner).pw_uid, members(args.groups), args.notify_command, args.sent
+    )
+    if done or bad:
+        print(f"{done} delivered, {bad} refused or failed")
+
+
+if __name__ == "__main__":
+    main()

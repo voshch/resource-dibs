@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+"""dibs-beat: record uptime checks and fetch a remote heartbeat record."""
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import json
+import logging
+import os
+import re
+import socket
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+log = logging.getLogger("dibs-beat")
+DB_SOCKET = "/run/mysqld/mysqld.sock"
+BEAT_TIMEOUT_S = 30
+CURSOR_FILE = "beat-cursor"
+INSERT_CHECK = "INSERT IGNORE INTO uptime_checks (ts, host, check_name, ok, ms) VALUES (%s,%s,%s,%s,%s)"
+INSERT_BEAT = "INSERT IGNORE INTO beats (ts, host) VALUES (%s,%s)"
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def utc(ts):
+    """Naive UTC datetime of an epoch time."""
+    return dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None, microsecond=0)
+
+
+def check_banner(host, port, timeout):
+    """(ok, ms): the server sends a line starting with SSH- within timeout."""
+    start = time.monotonic()
+    deadline = start + timeout
+    data = b""
+    ok = False
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as s:
+            while b"\n" not in data and len(data) < 255:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                s.settimeout(left)
+                chunk = s.recv(255)
+                if not chunk:
+                    break
+                data += chunk
+        ok = data.startswith(b"SSH-")
+    except OSError:
+        pass
+    return ok, round((time.monotonic() - start) * 1000)
+
+
+def check_http(url, timeout, max_status):
+    """(ok, ms): any answer counts when max_status is None, else a status at or below it."""
+    start = time.monotonic()
+    opener = urllib.request.build_opener(NoRedirect)
+    status = None
+    try:
+        with opener.open(urllib.request.Request(url, headers={"User-Agent": "dibs-beat"}), timeout=timeout) as r:
+            status = r.status
+    except urllib.error.HTTPError as e:
+        status = e.code
+    except (OSError, ValueError):
+        pass
+    ok = status is not None and (max_status is None or status <= max_status)
+    return ok, round((time.monotonic() - start) * 1000)
+
+
+def plan_checks(cfg):
+    """Flat list of (host, check_name, function, args) from the config."""
+    plan = []
+    for t in cfg.get("targets", []):
+        if "ssh" in t:
+            plan.append((t["host"], "ssh", check_banner, (t["ssh"]["host"], t["ssh"].get("port", 22))))
+        if "web" in t:
+            plan.append((t["host"], "web", check_http, (t["web"]["url"], t["web"].get("max_status"))))
+    return plan
+
+
+def run_checks(cfg, timeout):
+    """uptime_checks rows (without ts): (host, check_name, ok, ms)."""
+    plan = plan_checks(cfg)
+    if not plan:
+        return []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(plan)) as pool:
+        futures = [pool.submit(call_check, fn, args, timeout) for _h, _n, fn, args in plan]
+        results = [f.result() for f in futures]
+    return [(host, name, int(ok), ms) for (host, name, _fn, _args), (ok, ms) in zip(plan, results)]
+
+
+def call_check(fn, args, timeout):
+    try:
+        if fn is check_http:
+            return fn(args[0], timeout, args[1])
+        return fn(args[0], args[1], timeout)
+    except Exception as e:
+        log.warning("check failed: %s", e)
+        return False, round(timeout * 1000)
+
+
+def beat_command(beat):
+    """ssh command line of the remote beat."""
+    return [
+        "ssh",
+        "-i",
+        beat["key"],
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        f"UserKnownHostsFile={beat['known_hosts']}",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        f"{beat['user']}@{beat['gateway']}",
+    ]
+
+
+def parse_beats(output):
+    """Arrival times (epoch seconds) of the digit-only lines in output."""
+    return [int(x) for x in output.split() if re.fullmatch("[0-9]{9,10}", x)]
+
+
+def read_cursor(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return 0
+
+
+def write_cursor(path, value):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"{value}\n")
+    os.replace(tmp, path)
+
+
+def fetch_beats(beat, cursor):
+    """Arrival times the remote holds after cursor."""
+    res = subprocess.run(
+        beat_command(beat), input=f"{cursor}\n", capture_output=True, text=True, timeout=BEAT_TIMEOUT_S
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"ssh exit {res.returncode}: {res.stderr.strip()[:200]}")
+    return parse_beats(res.stdout)
+
+
+def beat_rows(host, arrivals):
+    """Distinct (minute, host) beats rows."""
+    return [(utc(m * 60), host) for m in sorted({a // 60 for a in arrivals})]
+
+
+def write_rows(db_name, checks, beats):
+    import pymysql
+
+    conn = pymysql.connect(
+        unix_socket=DB_SOCKET,
+        user="root",
+        database=db_name,
+        autocommit=True,
+        connect_timeout=5,
+        read_timeout=10,
+        write_timeout=10,
+    )
+    try:
+        with conn.cursor() as cur:
+            for row in checks:
+                cur.execute(INSERT_CHECK, row)
+            for row in beats:
+                cur.execute(INSERT_BEAT, row)
+    finally:
+        conn.close()
+
+
+def notify(message):
+    """Send message to systemd when it supervises this process."""
+    path = os.environ.get("NOTIFY_SOCKET", "")
+    if not path:
+        return
+    if path.startswith("@"):
+        path = "\0" + path[1:]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+        s.connect(path)
+        s.sendall(message.encode())
+
+
+def next_minute(now):
+    return (int(now // 60) + 1) * 60
+
+
+def beat_round(a, cfg, minute):
+    """One minute of checks and beats, written to the database."""
+    ts = utc(minute)
+    cursor_path = os.path.join(a.state_dir, CURSOR_FILE)
+    cursor = read_cursor(cursor_path)
+    arrivals = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        beat_future = pool.submit(fetch_beats, cfg["beat"], cursor) if "beat" in cfg else None
+        checks = run_checks(cfg, a.timeout_s)
+        if beat_future:
+            try:
+                arrivals = beat_future.result()
+            except Exception as e:
+                log.warning("beat failed: %s", e)
+    rows = [(ts, *c) for c in checks]
+    write_rows(a.db_name, rows, beat_rows(cfg["host"], arrivals))
+    if arrivals:
+        write_cursor(cursor_path, max(arrivals))
+    for c in checks:
+        log.debug("%s %s ok=%s %sms", *c)
+
+
+def main():
+    p = argparse.ArgumentParser(description="Record uptime checks and fetch the remote heartbeat record every minute")
+    p.add_argument("--config", default="/etc/dibs/metrics.json", help="JSON with host, targets and beat")
+    p.add_argument("--state-dir", default="/var/lib/dibs-metrics", help="directory holding the beat cursor")
+    p.add_argument("--timeout-s", type=float, default=10, help="seconds each check may take")
+    p.add_argument("--db-name", default="dibs", help="database holding the tables")
+    p.add_argument("-v", action="store_true", help="debug logging")
+    a = p.parse_args()
+    logging.basicConfig(level=logging.DEBUG if a.v else logging.INFO, format="%(levelname)s %(message)s")
+    with open(a.config, encoding="utf-8") as f:
+        cfg = json.load(f)
+    cfg.setdefault("host", socket.gethostname().split(".")[0])
+
+    notify("READY=1")
+    while True:
+        minute = next_minute(time.time())
+        time.sleep(max(0, minute - time.time()))
+        try:
+            beat_round(a, cfg, minute)
+        except Exception as e:
+            log.warning("round %s failed: %s", utc(minute), e)
+        notify("WATCHDOG=1")
+
+
+if __name__ == "__main__":
+    main()

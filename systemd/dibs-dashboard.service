@@ -1,0 +1,14 @@
+[Unit]
+Description=dibs dashboard, API and booking approvals
+Requires=dibs-dashboard.socket
+After=dibs-dashboard.socket mariadb.service slurmctld.service dibs-watchdog.service
+[Service]
+User=dibs
+RuntimeDirectory=dibs
+RuntimeDirectoryMode=0755
+StateDirectory=dibs
+ExecStart=/usr/local/sbin/dibs-dashboard --config /etc/dibs/dashboard.json
+Restart=always
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

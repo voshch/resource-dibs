@@ -1,0 +1,7 @@
+{
+  "host": "box1",
+  "targets": [
+    {"host": "box1", "ssh": {"host": "127.0.0.1", "port": 22},
+     "web": {"url": "http://127.0.0.1:8470/", "max_status": null}}
+  ]
+}

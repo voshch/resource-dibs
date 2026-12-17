@@ -1,0 +1,1938 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Server Dashboard</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20158.75%20158.75'%3E%3Cpath%20d='M%20595,300%20447.5,555.47749%20h%20-295%20L%205,300%20152.5,44.522506%20l%20295,0%20z'%20transform='scale(0.264583)'%20fill='%23ffffff'%20stroke='%23000000'%20stroke-width='10.001'/%3E%3Crect%20width='20.724813'%20height='22.685043'%20x='42.994793'%20y='124.28504'%20fill='%23353535'/%3E%3Crect%20width='20.724813'%20height='33.797543'%20x='69.011269'%20y='113.17254'%20fill='%23ab0000'/%3E%3Crect%20width='20.727449'%20height='44.910042'%20x='95.027748'%20y='102.06004'%20fill='%23a69090'/%3E%3Cg%20transform='rotate(121.15359,79.375003,79.375006)'%3E%3Crect%20width='20.724813'%20height='33.797543'%20x='42.994793'%20y='113.17255'%20fill='%23353535'/%3E%3Crect%20width='20.724813'%20height='22.68504'%20x='69.011269'%20y='124.28504'%20fill='%23ab0000'/%3E%3Crect%20width='20.727449'%20height='44.910042'%20x='95.027748'%20y='102.06004'%20fill='%23a69090'/%3E%3C/g%3E%3Cg%20transform='rotate(-120,79.375003,79.375006)'%3E%3Crect%20width='20.724813'%20height='22.685043'%20x='42.994793'%20y='124.28504'%20fill='%23353535'/%3E%3Crect%20width='20.724813'%20height='44.910038'%20x='69.011269'%20y='102.06004'%20fill='%23ab0000'/%3E%3Crect%20width='20.727449'%20height='33.797543'%20x='95.027748'%20y='113.17255'%20fill='%23a69090'/%3E%3C/g%3E%3Cpath%20d='M%20595,300%20447.5,555.47749%20h%20-295%20L%205,300%20152.5,44.522506%20l%20295,0%20z'%20transform='scale(0.264583)'%20fill='none'%20stroke='%23000000'%20stroke-width='10.001'/%3E%3C/svg%3E">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/fullcalendar/6.1.21/index.global.min.js" integrity="sha512-eLeo0CT9Vr4R/HnERKKvhsBlR9XTYsM5zLvG7hzPqmfTeaRxGc6Trof9hvFIbIbntaPYpG5Vr1XbQpfFha7/zQ==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<style>
+:root {
+  color-scheme: light;
+  --bg: #f9f9f7;
+  --surface: #fcfcfb;
+  --surface-2: #f0efec;
+  --ink: #0b0b0b;
+  --ink-2: #52514e;
+  --muted: #74726c;
+  --grid: #e1e0d9;
+  --axis: #c3c2b7;
+  --border: rgba(11, 11, 11, 0.12);
+  --accent: #2a78d6;
+  --accent-ink: #ffffff;
+  --mine: rgba(42, 120, 214, 0.10);
+  --critical: #d03b3b;
+  --warning: #b97a00;
+  --good: #006300;
+  --system: #898781;
+  --st-up: #0ca30c;
+  --st-warn: #fab219;
+  --st-down: #d03b3b;
+  --u0: #2a78d6;
+  --u1: #eb6834;
+  --u2: #1baf7a;
+  --u3: #eda100;
+  --u4: #e87ba4;
+  --u5: #008300;
+  --u6: #4a3aa7;
+  --u7: #e34948;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0d0d0d;
+    --surface: #1a1a19;
+    --surface-2: #262624;
+    --ink: #ffffff;
+    --ink-2: #c3c2b7;
+    --muted: #9a988f;
+    --grid: #2c2c2a;
+    --axis: #45453f;
+    --border: rgba(255, 255, 255, 0.12);
+    --accent: #3987e5;
+    --accent-ink: #ffffff;
+    --mine: rgba(57, 135, 229, 0.16);
+    --critical: #e66767;
+    --warning: #fab219;
+    --good: #0ca30c;
+    --system: #77756f;
+    --u0: #3987e5;
+    --u1: #d95926;
+    --u2: #199e70;
+    --u3: #c98500;
+    --u4: #d55181;
+    --u5: #008300;
+    --u6: #9085e9;
+    --u7: #e66767;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0d0d0d;
+  --surface: #1a1a19;
+  --surface-2: #262624;
+  --ink: #ffffff;
+  --ink-2: #c3c2b7;
+  --muted: #9a988f;
+  --grid: #2c2c2a;
+  --axis: #45453f;
+  --border: rgba(255, 255, 255, 0.12);
+  --accent: #3987e5;
+  --accent-ink: #ffffff;
+  --mine: rgba(57, 135, 229, 0.16);
+  --critical: #e66767;
+  --warning: #fab219;
+  --good: #0ca30c;
+  --system: #77756f;
+  --u0: #3987e5;
+  --u1: #d95926;
+  --u2: #199e70;
+  --u3: #c98500;
+  --u4: #d55181;
+  --u5: #008300;
+  --u6: #9085e9;
+  --u7: #e66767;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  overflow-x: hidden;
+}
+main, header .in, nav .in { max-width: 1280px; margin: 0 auto; padding: 0 16px; }
+header { background: var(--surface); border-bottom: 1px solid var(--border); }
+header .in { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding-top: 10px; padding-bottom: 10px; }
+h1 { font-size: 17px; margin: 0; font-weight: 650; }
+h1 .host { color: var(--ink-2); font-weight: 500; }
+.meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; color: var(--ink-2); font-size: 13px; margin-left: auto; }
+.badge { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 11px; font-weight: 650; letter-spacing: 0.02em; background: var(--accent); color: var(--accent-ink); vertical-align: 1px; }
+.badge.warn { background: var(--critical); }
+button, select, input { font: inherit; color: inherit; }
+button {
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+  padding: 4px 10px; cursor: pointer;
+}
+button:hover:not(:disabled) { background: var(--surface-2); }
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+button.primary { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+button.danger { color: var(--critical); }
+select, input[type="text"], input[type="datetime-local"] { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 4px 8px; max-width: 100%; }
+nav { background: var(--surface); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+nav .in { display: flex; gap: 2px; overflow-x: auto; }
+nav button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 9px 12px; background: none; color: var(--ink-2); white-space: nowrap; }
+nav button[aria-selected="true"] { color: var(--ink); border-bottom-color: var(--accent); font-weight: 600; }
+nav button .badge { margin-left: 4px; }
+main { padding-top: 14px; padding-bottom: 40px; }
+section[hidden] { display: none; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; min-width: 0; }
+h2 { font-size: 14px; margin: 0 0 8px; font-weight: 650; }
+h2 small, .note { color: var(--muted); font-weight: 400; font-size: 12px; }
+.err { color: var(--critical); background: color-mix(in srgb, var(--critical) 10%, var(--surface)); border: 1px solid color-mix(in srgb, var(--critical) 35%, transparent); border-radius: 6px; padding: 6px 10px; margin: 0 0 10px; white-space: pre-wrap; }
+.err:empty { display: none; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.tile { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+.tile .k { color: var(--ink-2); font-size: 12px; }
+.tile .v { font-size: 20px; font-weight: 600; }
+.tile .s { color: var(--muted); font-size: 12px; }
+.tile.mine { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+.tile.alert .v { color: var(--critical); }
+.barwrap { position: relative; padding: 18px 0 30px; }
+.cardhead { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-top: 6px; }
+.cardhead b { font-size: 13px; font-weight: 600; }
+.cardhead b span { color: var(--ink-2); font-weight: 400; }
+.barwrap + .cardhead { padding-top: 10px; border-top: 1px solid var(--grid); }
+.bar { display: flex; height: 30px; border-radius: 4px; overflow: hidden; background: var(--surface-2); }
+.seg { height: 100%; border-right: 2px solid var(--surface); min-width: 0; }
+.seg.booking { background: var(--c); }
+.seg.claim { background: repeating-linear-gradient(135deg, var(--c) 0 3px, color-mix(in srgb, var(--c) 35%, var(--surface)) 3px 6px); }
+.seg.unreserved { background: color-mix(in srgb, var(--c) 38%, var(--surface)); }
+.seg.system { background: var(--system); }
+.seg.free { background: transparent; border-right: 0; flex: 1 1 auto; }
+.mark { position: absolute; top: 12px; height: 42px; width: 2px; background: var(--ink); }
+.mark span { position: absolute; top: -16px; right: 4px; font-size: 11px; color: var(--ink-2); white-space: nowrap; }
+.headroom { position: absolute; top: 54px; height: 6px; right: 0; background: repeating-linear-gradient(135deg, var(--muted) 0 2px, transparent 2px 5px); border-radius: 2px; }
+.headroom span { position: absolute; top: 8px; right: 0; font-size: 11px; color: var(--ink-2); white-space: nowrap; }
+.scale { position: absolute; top: 52px; left: 0; font-size: 11px; color: var(--muted); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--ink-2); margin-top: 4px; }
+.legend i { display: inline-block; width: 14px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+.legend i.booking { background: var(--c, var(--ink-2)); }
+.legend i.claim { background: repeating-linear-gradient(135deg, var(--c, var(--ink-2)) 0 3px, transparent 3px 6px); border: 1px solid var(--c, var(--ink-2)); }
+.legend i.unreserved { background: color-mix(in srgb, var(--c, var(--ink-2)) 38%, var(--surface)); }
+.legend i.system { background: var(--system); }
+.legend i.free { background: var(--surface-2); border: 1px solid var(--border); }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--c); margin-right: 6px; vertical-align: 0; }
+.scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; vertical-align: top; }
+th { font-weight: 600; color: var(--ink-2); font-size: 12px; }
+td.num, th.num { text-align: right; }
+td.wrap { white-space: normal; min-width: 160px; max-width: 360px; }
+tr.me td { background: var(--mine); }
+tr.me td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+tr.expandable { cursor: pointer; }
+tr.expandable:hover td { background: var(--surface-2); }
+tr.killed td { background: color-mix(in srgb, var(--st-down) 16%, transparent); font-weight: 600; }
+.processes { max-height: 440px; overflow-y: auto; }
+.processes thead th { position: sticky; top: 0; background: var(--surface); }
+tr.detail > td { background: var(--surface); white-space: normal; padding: 10px 8px 14px; }
+.caret { display: inline-block; width: 12px; color: var(--muted); }
+.deadline { color: var(--critical); font-weight: 600; }
+.state { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 12px; border: 1px solid var(--border); }
+.state.pending, .state.waiting { border-style: dashed; }
+.state.running, .state.active { background: var(--surface-2); }
+.state.denied, .state.auto_cancel, .state.cancelled { color: var(--muted); }
+.state.protected { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, transparent); }
+.maint { background: color-mix(in srgb, var(--warning) 14%, var(--surface)); border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent); border-radius: 6px; padding: 6px 10px; margin: 0 0 10px; }
+.maint:empty { display: none; }
+.maint p { margin: 0; }
+.maint p + p { margin-top: 4px; }
+.maint p.active { color: var(--critical); font-weight: 600; }
+.maintform { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; margin: 10px 0; }
+.maintform label { display: flex; flex-direction: column; gap: 2px; color: var(--ink-2); font-size: 12px; }
+.maintform label.inline { flex-direction: row; align-items: center; gap: 6px; font-size: 14px; }
+.maintform label.grow { flex: 1 1 260px; }
+.maintform label.grow input { width: 100%; }
+.empty { color: var(--muted); padding: 6px 0; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-bottom: 10px; }
+.controls label { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-2); }
+.pager { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 10px; }
+.pager[hidden] { display: none; }
+.chart { position: relative; }
+.chart svg { display: block; width: 100%; height: auto; overflow: visible; }
+.chart .tip {
+  position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); white-space: nowrap; display: none; z-index: 2;
+}
+.chart .tip b { font-weight: 600; }
+.axis text { fill: var(--muted); font-size: 11px; }
+.axis line { stroke: var(--grid); }
+.fits-no { color: var(--critical); font-size: 12px; white-space: normal; max-width: 220px; display: block; }
+.review { position: relative; display: inline-block; }
+.chip { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 3px 12px; font-weight: 600; white-space: nowrap; }
+.chip .caret { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 5px solid currentColor; }
+.pop {
+  position: fixed; z-index: 20; width: 320px; max-width: calc(100vw - 32px);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  padding: 12px; white-space: normal; text-align: left;
+}
+.pop h4 { margin: 0 0 8px; font-size: 13px; font-weight: 650; }
+.pop label { display: grid; grid-template-columns: auto 1fr; gap: 0 8px; padding: 6px 4px; border-radius: 6px; cursor: pointer; }
+.pop label:hover { background: var(--surface-2); }
+.pop label.off { cursor: not-allowed; opacity: 0.55; }
+.pop label input { margin: 3px 0 0; grid-row: span 2; }
+.pop label b { font-weight: 600; }
+.pop label span { color: var(--ink-2); font-size: 12px; }
+.pop textarea {
+  width: 100%; min-height: 64px; margin: 8px 0; resize: vertical; font: inherit; color: inherit;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; box-sizing: border-box;
+}
+.pop .foot { display: flex; align-items: center; gap: 8px; justify-content: flex-end; }
+.pop .foot .rowerr { flex: 1; }
+.rowerr { color: var(--critical); font-size: 12px; white-space: normal; }
+.rowerr:empty { display: none; }
+dialog { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--ink); padding: 14px 16px; max-width: min(460px, calc(100vw - 32px)); width: 100%; }
+dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 0 0 12px; }
+dt { color: var(--ink-2); }
+dd { margin: 0; overflow-wrap: anywhere; }
+#calendar { min-height: 480px; }
+.fc { --fc-border-color: var(--grid); --fc-page-bg-color: var(--surface); --fc-neutral-bg-color: var(--surface-2); --fc-today-bg-color: var(--mine); --fc-now-indicator-color: var(--critical); --fc-button-bg-color: var(--surface); --fc-button-border-color: var(--border); --fc-button-text-color: var(--ink); --fc-button-hover-bg-color: var(--surface-2); --fc-button-hover-border-color: var(--border); --fc-button-active-bg-color: var(--surface-2); --fc-button-active-border-color: var(--accent); }
+.fc .fc-toolbar { flex-wrap: wrap; gap: 8px; }
+.fc .fc-toolbar-title { font-size: 16px; }
+.fc .fc-button { padding: 3px 9px; font-size: 13px; }
+.fc .fc-button-primary:not(:disabled).fc-button-active { color: var(--ink); font-weight: 600; }
+.fc .fc-col-header-cell-cushion, .fc .fc-daygrid-day-number { color: var(--ink); text-decoration: none; }
+.fc .ev { --fc-event-text-color: var(--ink); background: color-mix(in srgb, var(--c) 30%, var(--surface)); border: 1px solid var(--c); border-left-width: 4px; color: var(--ink); cursor: pointer; }
+.fc .ev .fc-event-main, .fc .ev .fc-event-title, .fc .ev .fc-event-time { color: var(--ink); }
+.fc .ev.running, .fc .ev.active, .fc .ev.waiting { background: color-mix(in srgb, var(--c) 62%, var(--surface)); }
+.fc .ev.pending { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--c) 30%, var(--surface)) 0 6px, var(--surface) 6px 11px); border-style: dashed; border-left-style: solid; }
+.fc .ev.mine .fc-event-title { font-weight: 650; }
+.fc .maint-ev { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--warning) 32%, transparent) 0 8px, color-mix(in srgb, var(--warning) 14%, transparent) 8px 16px); opacity: 1; }
+.fc .maint-ev .fc-event-title { color: var(--ink); font-size: 12px; font-weight: 600; font-style: normal; white-space: normal; padding: 2px 4px; }
+.fc .ev.done, .fc .ev.cancelled, .fc .ev.denied, .fc .ev.auto_cancel { opacity: 0.55; }
+.tzlabel { color: var(--muted); font-size: 12px; }
+.detailbox { position: sticky; left: 0; }
+.uprow { display: grid; grid-template-columns: 170px minmax(0, 1fr); gap: 4px 14px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--grid); }
+.uprow:nth-last-child(2) { border-bottom: 0; }
+.uphost b { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.uphost .big { font-size: 20px; font-weight: 600; }
+.uphost .big small { font-size: 12px; font-weight: 400; color: var(--ink-2); }
+.strip { display: flex; gap: 2px; height: 28px; }
+.cell, .key { display: flex; align-items: center; justify-content: center; border-radius: 2px; font-size: 10px; font-weight: 700; line-height: 1; color: #ffffff; }
+.cell { flex: 1 1 0; min-width: 0; }
+.legend i.key { display: inline-flex; width: 14px; height: 14px; margin-right: 5px; vertical-align: -3px; }
+.cell.up, .key.up { background: var(--st-up); }
+.cell.degraded, .key.degraded { background: repeating-linear-gradient(135deg, var(--st-warn) 0 3px, color-mix(in srgb, var(--st-warn) 40%, var(--surface)) 3px 6px); color: #0b0b0b; }
+.cell.down, .key.down { background: var(--st-down); }
+.cell.unknown, .key.unknown { background: var(--surface-2); border: 1px dashed var(--axis); }
+.cell.degraded::after, .key.degraded::after { content: "!"; }
+.cell.down::after, .key.down::after { content: "x"; }
+.cell:hover, .cell:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+.stripscale { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 2px; }
+.state.st-down { color: var(--critical); border-color: color-mix(in srgb, var(--critical) 45%, transparent); }
+.state.st-degraded { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); }
+.chartgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 0 18px; }
+.chart h3 { font-size: 13px; margin: 6px 0; font-weight: 600; }
+.chart .legend i.line { height: 2px; border-radius: 0; vertical-align: 3px; }
+.pickable { cursor: pointer; }
+@media (max-width: 640px) {
+  #pending thead, .stack thead { display: none; }
+  #pending table, #pending tbody, #pending tr, #pending td, .stack table, .stack tbody, .stack tr, .stack td { display: block; width: 100%; }
+  #pending tr, .stack tr { border-bottom: 1px solid var(--grid); padding: 8px 0; }
+  #pending td, .stack td { border: 0; padding: 2px 0; text-align: left; white-space: normal; max-width: none; min-width: 0; }
+  #pending td::before, .stack td::before { content: attr(data-label); display: inline-block; width: 92px; color: var(--ink-2); font-size: 12px; vertical-align: top; }
+  #pending td:last-child::before { display: none; }
+  .uprow { grid-template-columns: minmax(0, 1fr); }
+  #pending .review { margin-top: 6px; }
+  .meta { margin-left: 0; }
+  .tile .v { font-size: 17px; }
+  .fc .fc-toolbar-title { font-size: 14px; }
+  .fc .fc-toolbar.fc-header-toolbar { flex-direction: column; align-items: stretch; }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="in">
+    <h1>Server Dashboard <span class="host" id="host"></span></h1>
+    <div class="meta">
+      <span id="who"></span>
+      <span id="updated"></span>
+      <span id="stale" class="badge warn" hidden>watchdog data is stale</span>
+      <span id="tz" class="tzlabel"></span>
+      <button id="theme" type="button" title="Switch theme"></button>
+    </div>
+  </div>
+</header>
+<nav>
+  <div class="in" role="tablist">
+    <button type="button" role="tab" data-tab="now">Now</button>
+    <button type="button" role="tab" data-tab="server">Server</button>
+    <button type="button" role="tab" data-tab="calendar">Calendar</button>
+    <button type="button" role="tab" data-tab="history">History</button>
+    <button type="button" role="tab" data-tab="approvals" hidden>Approvals <span class="badge" id="pendingCount" hidden></span></button>
+    <button type="button" role="tab" data-tab="usage" hidden>Usage</button>
+  </div>
+</nav>
+<main>
+  <p class="err" id="globalErr"></p>
+  <div class="maint" id="maintBanner"></div>
+
+  <section id="tab-now" hidden>
+    <p class="err" id="nowErr"></p>
+    <div class="tiles" id="tiles"></div>
+    <div class="card">
+      <h2>Card memory <small id="barNote"></small></h2>
+      <div id="bars"></div>
+      <div class="legend" id="legend"></div>
+    </div>
+    <div class="card">
+      <h2>Users <small>allowance is bookings and claim grants plus a fair share of the unreserved pool, smaller the more a user books, unreserved use above that share is red</small></h2>
+      <div class="scroll" id="users"></div>
+    </div>
+    <div class="card">
+      <h2>Pending kills</h2>
+      <div class="scroll" id="kills"></div>
+    </div>
+    <div class="card">
+      <h2>Claims and bookings on the card</h2>
+      <div class="scroll" id="jobs"></div>
+    </div>
+  </section>
+
+  <section id="tab-server" hidden>
+    <p class="err" id="serverErr"></p>
+    <div class="tiles" id="serverTiles"></div>
+    <div class="card">
+      <h2>Uptime <small>last 30 days, one cell per UTC day, colored by its worst state</small></h2>
+      <p class="err" id="uptimeErr"></p>
+      <div class="legend" style="margin: 0 0 6px">
+        <span><i class="key up"></i>up</span>
+        <span><i class="key degraded"></i>degraded</span>
+        <span><i class="key down"></i>down</span>
+        <span><i class="key unknown"></i>no data</span>
+      </div>
+      <div class="chart" id="uptime"></div>
+    </div>
+    <div class="card">
+      <h2>Recent incidents <small id="incTz"></small></h2>
+      <div class="scroll stack" id="incidents"></div>
+    </div>
+    <div class="card">
+      <div class="controls">
+        <h2 style="margin: 0">Host load</h2>
+        <label>Since <select id="serverSince"><option value="24h">24 hours</option><option value="7d">7 days</option><option value="30d">30 days</option><option value="90d">90 days</option></select></label>
+      </div>
+      <div class="chartgrid">
+        <div class="chart" id="hostRam"></div>
+        <div class="chart" id="hostCpu"></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-calendar" hidden>
+    <p class="err" id="calErr"></p>
+    <div class="card">
+      <div class="legend" style="margin: 0 0 10px">
+        <span><i class="unreserved" style="border: 1px dashed var(--ink-2)"></i>pending approval</span>
+        <span><i class="unreserved"></i>approved</span>
+        <span><i class="booking"></i>running (grant/request for claims)</span>
+        <span><i class="booking" style="opacity: 0.55"></i>ended</span>
+        <span class="tzlabel" id="calTz"></span>
+      </div>
+      <div id="calendar"></div>
+    </div>
+  </section>
+
+  <section id="tab-history" hidden>
+    <p class="err" id="histErr"></p>
+    <div class="card">
+      <div class="controls">
+        <label>Since <select id="histSince"><option value="7d">7 days</option><option value="30d">30 days</option><option value="90d">90 days</option></select></label>
+        <label>User <select id="histUser"><option value="">all users</option></select></label>
+        <label><input type="checkbox" id="histMine"> mine only</label>
+        <span class="tzlabel" id="histTz"></span>
+      </div>
+      <div class="scroll" id="histTable"></div>
+      <div class="pager" id="histPager" hidden>
+        <button type="button" id="histPrev">Previous</button>
+        <span class="note" id="histPage"></span>
+        <button type="button" id="histNext">Next</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Totals per user</h2>
+      <div class="scroll" id="histTotals"></div>
+    </div>
+  </section>
+
+  <section id="tab-approvals" hidden>
+    <div class="card">
+      <h2>Pending bookings <small id="apprTz"></small></h2>
+      <p class="err" id="apprErr"></p>
+      <div class="scroll" id="pending"></div>
+    </div>
+    <div class="card" id="maintCard">
+      <h2>Maintenance <small id="maintTz"></small></h2>
+      <p class="err" id="maintErr"></p>
+      <div class="scroll" id="maintList"></div>
+      <form class="maintform" id="maintForm" autocomplete="off">
+        <label>Start <input type="datetime-local" id="maintFrom"></label>
+        <label class="inline"><input type="checkbox" id="maintNow"> now</label>
+        <label>Length <input type="text" id="maintFor" placeholder="4h" size="8"></label>
+        <label class="grow">Reason <input type="text" id="maintReason" maxlength="500"></label>
+        <button type="button" id="maintCheck">Check</button>
+      </form>
+      <div id="maintPlan"></div>
+      <div class="controls">
+        <label id="maintCancelRow" hidden><input type="checkbox" id="maintCancel"> cancel or trim the overlapping claims and bookings, their owners are mailed</label>
+        <button type="button" class="primary" id="maintSchedule">Schedule</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Decisions <small>last 30 days</small></h2>
+      <p class="err" id="decErr"></p>
+      <div class="scroll" id="decisions"></div>
+    </div>
+  </section>
+
+  <section id="tab-usage" hidden>
+    <p class="err" id="usageErr"></p>
+    <div class="card">
+      <div class="controls">
+        <label>Since <select id="usageSince"><option value="24h">24 hours</option><option value="7d">7 days</option><option value="30d">30 days</option><option value="90d">90 days</option></select></label>
+        <span class="tzlabel" id="usageTz"></span>
+      </div>
+      <h2>Users <small>sorted by peak RAM</small></h2>
+      <div class="scroll stack" id="usageUsers"></div>
+    </div>
+    <div class="card">
+      <h2>RAM over time per user <small>average per bucket, click to list the top processes then</small></h2>
+      <div class="chart" id="usageRam"></div>
+    </div>
+    <div class="card">
+      <h2>CPU over time per user <small>average per bucket, click to list the top processes then</small></h2>
+      <div class="chart" id="usageCpu"></div>
+    </div>
+    <div class="card">
+      <h2>Disk per user <small id="diskWhen"></small></h2>
+      <div class="scroll stack" id="usageDisk"></div>
+    </div>
+    <div class="card">
+      <h2>Disk over time per user <small>own and container files, average per bucket</small></h2>
+      <div class="chart" id="usageDiskChart"></div>
+    </div>
+    <div class="card">
+      <div class="controls">
+        <h2 style="margin: 0">Top processes <small id="topWhen"></small></h2>
+        <button type="button" id="topLatest" hidden>Show latest</button>
+      </div>
+      <div class="scroll stack" id="usageTop"></div>
+    </div>
+    <div class="card">
+      <h2>Events <small>memory stalls, OOM kills and reboots in this period, expand a stall or kill to see the processes</small></h2>
+      <div class="scroll stack" id="usageEvents"></div>
+    </div>
+  </section>
+</main>
+
+<dialog id="details">
+  <h2 id="detTitle"></h2>
+  <dl id="detBody"></dl>
+  <form method="dialog"><button type="submit">Close</button></form>
+</dialog>
+
+<script>
+"use strict"
+
+const TABS = ["now", "server", "calendar", "history", "approvals", "usage"]
+const ADMIN_TABS = ["approvals", "usage"]
+const HIST_PAGE = 50
+const SINCE = ["7d", "30d", "90d"]
+const RANGES = ["24h", "7d", "30d", "90d"]
+const ENDED = ["done", "cancelled", "denied", "auto_cancel"]
+const USAGE_TOP = 8
+const UPTIME_EVERY_S = 300
+const STATE_NAME = { up: "up", degraded: "degraded", down: "down", unknown: "no data" }
+const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "local time"
+const app = { eventOpen: new Map(), slots: new Map(), uptimeAt: 0, me: null, admin: false, state: null, tab: "now", cal: null, knownUsers: new Set(), timers: {}, busy: {}, jobRows: new Map(), jobOpen: new Map(), histOpen: new Set() }
+
+const $ = id => document.getElementById(id)
+
+function store(key, value) {
+  try {
+    if (value === undefined) return localStorage.getItem("gpu-res." + key)
+    localStorage.setItem("gpu-res." + key, value)
+  } catch (e) {
+    return null
+  }
+  return null
+}
+
+function esc(v) {
+  return String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[c])
+}
+
+async function api(path, opts = {}) {
+  const init = { method: opts.method || "GET", headers: { Accept: "application/json" } }
+  if (opts.body !== undefined) {
+    init.method = opts.method || "POST"
+    init.body = JSON.stringify(opts.body)
+  }
+  if (init.method !== "GET") init.headers["Content-Type"] = "application/json"
+  let res
+  try {
+    res = await fetch(path, init)
+  } catch (e) {
+    throw new Error(`Cannot reach the dashboard server (${e.message})`)
+  }
+  const text = await res.text()
+  let data = null
+  try {
+    data = text ? JSON.parse(text) : null
+  } catch (e) {
+    data = null
+  }
+  if (!res.ok) {
+    const msg = data && data.error ? data.error : (text || res.statusText)
+    throw new Error(`${res.status}: ${msg}`)
+  }
+  return data
+}
+
+function showErr(id, err) {
+  $(id).textContent = err ? err.message || String(err) : ""
+}
+
+const gb = mib => mib == null ? "-" : (mib / 1024).toFixed(mib >= 10240 ? 1 : 2).replace(/\.?0+$/, "") + " GB"
+const disk = g => g == null ? "-" : g >= 1024 ? (g / 1024).toFixed(1) + " TB" : Math.round(g) + " GB"
+const gbn = v => v == null ? "-" : Number(v).toFixed(1).replace(/\.0$/, "")
+const pct = v => v == null ? "-" : `${Math.round(v)} %`
+const WASTE_TIP = "Claim waste runs from -1 (best) over 0 (the default) to +1 (worst). A waste below 0 lengthens claims past the default 3 h, while one above 0 shortens them. Recent claims count most, whatever period is shown."
+
+function wasteCell(w) {
+  if (w == null) return `<td class="num">-</td>`
+  const tint = w < 0 ? "--good" : "--critical"
+  const text = w > 0 ? `+${w.toFixed(2)}` : w.toFixed(2)
+  return `<td class="num" style="color: color-mix(in oklab, var(${tint}) ${Math.round(Math.abs(w) * 100)}%, var(--ink))">${text}</td>`
+}
+
+function fmtTime(ts, withDay = true) {
+  if (ts == null) return "?"
+  const opts = { hour: "2-digit", minute: "2-digit", hour12: false }
+  if (withDay) Object.assign(opts, { weekday: "short", month: "short", day: "numeric" })
+  return new Date(ts * 1000).toLocaleString(undefined, opts)
+}
+
+function fmtDur(s) {
+  s = Math.max(0, Math.round(s))
+  const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60), sec = s % 60
+  if (d) return `${d}d ${h}h`
+  if (h) return `${h}h ${String(m).padStart(2, "0")}m`
+  if (m) return `${m}m ${String(sec).padStart(2, "0")}s`
+  return `${sec}s`
+}
+
+const span = (start, end) => start == null || end == null ? "?" : fmtDur(end - start)
+
+function countdown(ts) {
+  if (ts == null) return "?"
+  return `<span data-until="${ts}">${esc(untilText(ts))}</span>`
+}
+
+function untilText(ts) {
+  const left = ts - Date.now() / 1000
+  return left > 0 ? `in ${fmtDur(left)}` : `${fmtDur(-left)} ago`
+}
+
+function tick() {
+  for (const el of document.querySelectorAll("[data-until]")) el.textContent = untilText(Number(el.dataset.until))
+  if (app.state && app.state.ts != null) {
+    const mins = Math.floor((Date.now() / 1000 - app.state.ts) / 60)
+    const age = mins >= 1 ? ` (${mins} ${mins === 1 ? "minute" : "minutes"} ago)` : ""
+    $("updated").textContent = `updated ${fmtTime(app.state.ts, false)}${age}`
+  }
+}
+
+function userColor(name) {
+  let h = 2166136261
+  for (const ch of String(name)) {
+    h ^= ch.codePointAt(0)
+    h = Math.imul(h, 16777619) >>> 0
+  }
+  return `var(--u${h % 8})`
+}
+
+const dot = name => `<span class="dot" style="--c: ${userColor(name)}"></span>${esc(name)}`
+const stateTag = s => `<span class="state ${esc(s)}">${esc(String(s).replace("_", " "))}</span>`
+const stateTags = it => stateTag(it.state) + (it.protected ? ` ${stateTag("protected")}` : "")
+const manyCards = () => (app.state?.cards || []).length > 1
+const gpuLabel = i => i == null ? "-" : `GPU ${i}`
+const sum = vs => vs.some(v => v == null) ? null : vs.reduce((a, v) => a + v, 0)
+
+function table(cols, rows, empty) {
+  if (!rows.length) return `<div class="empty">${esc(empty)}</div>`
+  const head = cols.map(c => `<th class="${c.num ? "num" : ""}"${c.title ? ` title="${esc(c.title)}"` : ""}>${esc(c.label)}</th>`).join("")
+  return `<table><thead><tr>${head}</tr></thead><tbody>${rows.join("")}</tbody></table>`
+}
+
+function applyTheme(mode) {
+  const root = document.documentElement
+  if (mode === "light" || mode === "dark") root.dataset.theme = mode
+  else delete root.dataset.theme
+  $("theme").textContent = `Theme: ${mode || "auto"}`
+}
+
+function cycleTheme() {
+  const order = ["auto", "light", "dark"]
+  const cur = store("theme") || "auto"
+  const next = order[(order.indexOf(cur) + 1) % order.length]
+  store("theme", next)
+  applyTheme(next)
+}
+
+function selectTab(name) {
+  if (!TABS.includes(name) || (ADMIN_TABS.includes(name) && !app.admin)) name = "now"
+  app.tab = name
+  store("tab", name)
+  for (const b of document.querySelectorAll("nav [data-tab]")) b.setAttribute("aria-selected", String(b.dataset.tab === name))
+  for (const t of TABS) $("tab-" + t).hidden = t !== name
+  if (name === "server") loadServer(true)
+  if (name === "usage") loadUsage()
+  if (name === "calendar") showCalendar()
+  if (name === "history") loadHistory()
+  if (name === "approvals") loadApprovals()
+}
+
+function navState() {
+  return { tab: app.tab, jobs: [...app.jobOpen.keys()], since: $("histSince").value, user: $("histUser").value,
+    mine: $("histMine").checked, page: app.histPageNo || 0, hist: [...app.histOpen], scroll: Math.round(window.scrollY) }
+}
+
+function pushNav() {
+  const s = navState()
+  if (JSON.stringify({ ...s, scroll: 0 }) !== JSON.stringify({ ...history.state, scroll: 0 })) history.pushState(s, "", "#" + s.tab)
+}
+
+function replaceNav() {
+  history.replaceState(navState(), "", "#" + app.tab)
+}
+
+function saveScroll() {
+  clearTimeout(app.timers.scroll)
+  app.timers.scroll = setTimeout(replaceNav, 150)
+}
+
+function applyNav(s) {
+  if (s.user) app.knownUsers.add(s.user)
+  fillUserFilter()
+  $("histSince").value = s.since
+  $("histUser").value = s.user
+  $("histMine").checked = s.mine
+  app.histOpen = new Set(s.hist)
+  if (s.tab === "history") app.histWant = { page: s.page, scroll: s.scroll }
+  selectTab(s.tab)
+  if (s.tab === "now") syncJobs(s.jobs)
+  if (s.tab !== "history") window.scrollTo(0, s.scroll)
+}
+
+async function loadMe() {
+  try {
+    const me = await api("api/v1/me")
+    app.me = me.user
+    app.admin = !!me.admin
+    $("who").innerHTML = `signed in as <b>${esc(me.user)}</b>${me.admin ? ` <span class="badge">admin</span>` : ""}`
+    for (const t of ADMIN_TABS) document.querySelector(`nav [data-tab="${t}"]`).hidden = !app.admin
+    showErr("globalErr", null)
+  } catch (e) {
+    showErr("globalErr", e)
+  }
+}
+
+async function loadState() {
+  try {
+    const st = await api("api/v1/state")
+    app.state = st
+    $("host").textContent = st.host || ""
+    $("stale").hidden = !st.stale
+    for (const c of st.cards || []) for (const u of Object.keys(c.users || {})) app.knownUsers.add(u)
+    renderNow(st)
+    renderMaintenance(st.maintenance || [])
+    showErr("nowErr", null)
+    tick()
+  } catch (e) {
+    showErr("nowErr", e)
+  }
+}
+
+function renderNow(st) {
+  const cards = st.cards && st.cards.length ? st.cards : [{}]
+  const mineOn = c => (c.users || {})[app.me]
+  const mine = cards.map(mineOn).filter(Boolean)
+  const allowance = sum(cards.map(c => mineOn(c) ? mineOn(c).allowance_mib : c.fair_share_mib))
+  const victims = new Set(cards.flatMap(c => Object.entries(c.users || {}).filter(([, u]) => u.victim).map(([name]) => name))).size
+  $("tiles").innerHTML = [
+    tile(cards.length > 1 ? "Cards used" : "Card used", gb(sum(cards.map(c => c.used_mib))), `of ${gb(sum(cards.map(c => c.total_mib)))}`),
+    tile("Unreserved pool", gb(sum(cards.map(c => c.unreserved_mib))), `fair share up to ${gb(sum(cards.map(c => c.fair_share_mib)))}`),
+    tile("Your allowance", gb(allowance), mine.length ? `you use ${gb(sum(mine.map(u => u.used_mib)))}` : "you hold no GPU memory", "mine"),
+    tile("Pressure", st.pressure ? "yes" : "no", st.pressure ? `${victims} over allowance` : "nobody is killed", st.pressure ? "alert" : ""),
+    tile("Pending kills", String((st.pending_kills || []).length), "processes", (st.pending_kills || []).length ? "alert" : ""),
+    tile("Disk used", disk(st.disk?.used_gb), `of ${disk(st.disk?.total_gb)}`),
+  ].join("")
+  renderBar(cards)
+  renderUsers(cards)
+  renderKills(st.pending_kills || [])
+  renderJobs(st.claims || [], st.bookings || [])
+}
+
+function tile(k, v, s, cls = "") {
+  return `<div class="tile ${cls}"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s">${esc(s)}</div></div>`
+}
+
+const byUse = users => Object.entries(users || {}).sort((a, b) => b[1].used_mib - a[1].used_mib)
+
+function renderBar(cards) {
+  const multi = cards.length > 1
+  const head = c => `<div class="cardhead"><b>GPU ${esc(c.index)}${c.name ? ` <span>${esc(c.name)}</span>` : ""}</b>` +
+    `<span class="note">${gb(c.used_mib)} used of ${gb(c.total_mib)}</span></div>`
+  $("bars").innerHTML = cards.map(c => head(c) + barHtml(c)).join("")
+  $("barNote").textContent = `${gb(sum(cards.map(c => c.used_mib)))} used of ${gb(sum(cards.map(c => c.total_mib)) || 1)}` +
+    (multi ? ` on ${cards.length} cards` : "")
+  const used = new Map()
+  for (const c of cards) for (const [name, u] of Object.entries(c.users || {})) used.set(name, (used.get(name) || 0) + u.used_mib)
+  const order = [...used].sort((a, b) => b[1] - a[1])
+  const people = order.map(([name]) => `<span><i class="booking" style="--c: ${userColor(name)}"></i>${esc(name)}</span>`)
+  $("legend").innerHTML = people.join("") +
+    `<span><i class="booking"></i>booking</span><span><i class="claim"></i>claim</span><span><i class="unreserved"></i>unreserved</span>` +
+    `<span><i class="system"></i>system</span><span><i class="free"></i>free</span>`
+}
+
+function barHtml(card) {
+  const total = card.total_mib || 1
+  const w = mib => `${(mib / total * 100).toFixed(3)}%`
+  const segs = []
+  for (const [name, u] of byUse(card.users)) {
+    for (const tier of ["booking", "claim", "unreserved"]) {
+      const mib = u[tier + "_mib"] || 0
+      if (mib > 0) segs.push(`<div class="seg ${tier}" style="--c: ${userColor(name)}; width: ${w(mib)}" title="${esc(name)} ${tier} ${gb(mib)}"></div>`)
+    }
+  }
+  if (card.system_mib > 0) segs.push(`<div class="seg system" style="width: ${w(card.system_mib)}" title="system ${gb(card.system_mib)}"></div>`)
+  const free = Math.max(0, total - card.used_mib)
+  segs.push(`<div class="seg free" title="free ${gb(free)}"></div>`)
+  const poolPct = (card.pool_mib / total * 100).toFixed(3)
+  return `<div class="barwrap"><div class="bar">${segs.join("")}</div>` +
+    `<div class="mark" style="left: calc(${poolPct}% - 1px)"><span>pool ${gb(card.pool_mib)}</span></div>` +
+    `<div class="headroom" style="left: ${poolPct}%"><span>headroom ${gb(total - card.pool_mib)}</span></div>` +
+    `<div class="scale">0 to ${gb(total)}, free ${gb(free)}</div></div>`
+}
+
+function renderUsers(cards) {
+  const multi = cards.length > 1
+  const cols = [{ label: "User" }, ...(multi ? [{ label: "Card" }] : []), { label: "Used", num: 1 }, { label: "Allowance", num: 1 }, { label: "Booking", num: 1 },
+    { label: "Claim", num: 1 }, { label: "Unreserved", num: 1 }, { label: "Active" }, { label: "Kill deadline" }]
+  const rows = cards.flatMap(c => byUse(c.users).map(([name, u]) => {
+    const over = u.unreserved_mib > u.fair_share_mib
+    const victim = u.victim
+      ? `<span class="deadline">SIGTERM ${countdown(u.victim.deadline)}</span> <span class="note">${esc(u.victim.reason)}</span>`
+      : "-"
+    return `<tr class="${name === app.me ? "me" : ""}"><td>${dot(name)}${name === app.me ? ' <span class="note">(you)</span>' : ""}</td>` +
+      (multi ? `<td>${esc(gpuLabel(c.index))}</td>` : "") +
+      `<td class="num">${gb(u.used_mib)}</td><td class="num">${gb(u.allowance_mib)}</td><td class="num">${gb(u.booking_mib)}</td>` +
+      `<td class="num">${gb(u.claim_mib)}</td><td class="num"${over ? ' style="color: var(--critical)"' : ""}>${gb(u.unreserved_mib)}</td>` +
+      `<td>${u.active ? "yes" : `no, last ${fmtTime(u.last_seen, false)}`}</td><td>${victim}</td></tr>`
+  }))
+  $("users").innerHTML = table(cols, rows, "Nobody holds GPU memory")
+}
+
+function renderKills(kills) {
+  const multi = manyCards()
+  const cols = [{ label: "User" }, ...(multi ? [{ label: "Card" }] : []), { label: "PID", num: 1 }, { label: "Memory", num: 1 }, { label: "SIGTERM" }, { label: "SIGKILL" }, { label: "Reason" }]
+  const rows = kills.map(k => `<tr class="${k.user === app.me ? "me" : ""}"><td>${dot(k.user)}</td>${multi ? `<td>${esc(gpuLabel(k.card))}</td>` : ""}<td class="num">${esc(k.pid)}</td>` +
+    `<td class="num">${gb(k.mib)}</td><td class="deadline">${countdown(k.term_at)}</td><td>${countdown(k.kill_at)}</td><td>${esc(k.reason)}</td></tr>`)
+  $("kills").innerHTML = table(cols, rows, "No processes are scheduled to be killed")
+}
+
+function renderJobs(claims, bookings) {
+  const multi = manyCards()
+  const cols = [{ label: "" }, { label: "ID", num: 1 }, { label: "User" }, ...(multi ? [{ label: "Card" }] : []), { label: "Kind" }, { label: "Request", num: 1 }, { label: "Grant", num: 1 }, { label: "State" }, { label: "Start" }, { label: "End" }]
+  const jobs = [
+    ...bookings.map(b => ({ id: b.id, user: b.user, kind: "booking", req: b.shards * 1024,
+      grant: b.state === "running" ? b.guarantee_mib ?? b.shards * 1024 : null,
+      state: b.state === "running" && !b.active ? "starting" : b.state, protected: b.protected, start: b.start, end: b.end, card: b.card })),
+    ...claims.map(c => ({ id: c.id, user: c.user, kind: "claim", req: c.request_mib, grant: c.grant_mib, state: c.state,
+      start: c.first_seen, end: c.end, activeAt: c.state === "waiting" ? c.active_at : null, card: c.card })),
+  ].sort(byStart)
+  app.jobRows = new Map(jobs.map(r => [String(r.id), r]))
+  const rows = jobs.map(r => `<tr class="expandable ${r.user === app.me ? "me" : ""}" data-job="${esc(r.id)}" tabindex="0" aria-expanded="false">` +
+    `<td><span class="caret">+</span></td><td class="num">${esc(r.id)}</td><td>${dot(r.user)}</td>` +
+    (multi ? `<td>${esc(gpuLabel(r.card))}</td>` : "") +
+    `<td>${r.kind}</td><td class="num">${gb(r.req)}</td><td class="num">${gb(r.grant)}</td>` +
+    `<td>${stateTags(r)}${r.activeAt ? ` <span class="note">active ${countdown(r.activeAt)}</span>` : ""}</td>` +
+    `<td>${fmtTime(r.start)}</td><td>${fmtTime(r.end)}</td></tr>`)
+  const html = table(cols, rows, "No claims or bookings right now")
+  if (html === app.jobsHtml) return
+  app.jobsHtml = html
+  $("jobs").innerHTML = html
+  for (const [id, det] of app.jobOpen) {
+    const tr = $("jobs").querySelector(`tr[data-job="${CSS.escape(id)}"]`)
+    if (!tr) {
+      app.jobOpen.delete(id)
+      continue
+    }
+    setExpanded(tr, true)
+    tr.after(det)
+  }
+}
+
+function toggleJobRow(tr) {
+  const id = tr.dataset.job
+  const det = toggleRow(tr)
+  if (!det) {
+    app.jobOpen.delete(id)
+    return
+  }
+  app.jobOpen.set(id, det)
+  api("api/v1/bookings")
+    .then(d => showNote(det, (d.items || []).find(i => String(i.id) === id)?.note))
+    .catch(e => { det.querySelector(".err").textContent = e.message })
+  loadSeries(id, det, app.jobRows.get(id))
+}
+
+function syncJobs(ids) {
+  for (const tr of $("jobs").querySelectorAll("tr.expandable")) {
+    if (ids.includes(tr.dataset.job) !== (tr.getAttribute("aria-expanded") === "true")) toggleJobRow(tr)
+  }
+}
+
+function byStart(a, b) {
+  return (a.start ?? Infinity) - (b.start ?? Infinity) || 0
+}
+
+function eventTitle(it) {
+  const on = manyCards() && it.card != null ? ` on ${gpuLabel(it.card)}` : ""
+  if (it.kind === "claim") return `${it.user} ${it.grant_gb ?? "-"}/${it.request_gb} GB${on}`
+  return `${it.user} ${it.request_gb} GB${on}`
+}
+
+function toEvent(it) {
+  const end = it.end > it.start ? it.end : it.start + 3600
+  return {
+    id: String(it.id),
+    title: eventTitle(it),
+    start: it.start * 1000,
+    end: end * 1000,
+    classNames: ["ev", it.state, it.mine ? "mine" : ""].filter(Boolean),
+    extendedProps: { item: it },
+  }
+}
+
+function maintEvent(w) {
+  return {
+    id: `maint-${w.id}`,
+    title: `maintenance: ${w.reason}`,
+    start: w.start * 1000,
+    end: w.end * 1000,
+    display: app.cal?.view.type === "dayGridMonth" ? "block" : "background",
+    classNames: ["maint-ev"],
+    extendedProps: { maint: w },
+  }
+}
+
+function loadEvents(info, ok, fail) {
+  const from = Math.floor(info.start.getTime() / 1000)
+  const to = Math.ceil(info.end.getTime() / 1000)
+  api(`api/v1/bookings?from=${from}&to=${to}`)
+    .then(d => {
+      showErr("calErr", null)
+      const windows = (app.state?.maintenance || []).filter(w => w.start < to && w.end > from)
+      ok([...(d.items || []).filter(it => it.start != null && it.end != null).map(toEvent), ...windows.map(maintEvent)])
+    })
+    .catch(e => {
+      showErr("calErr", e)
+      fail(e)
+    })
+}
+
+function showCalendar() {
+  if (app.cal) {
+    app.cal.updateSize()
+    app.cal.refetchEvents()
+    return
+  }
+  if (typeof FullCalendar === "undefined") {
+    showErr("calErr", new Error("The calendar library did not load from cdnjs.cloudflare.com. Check the network and reload."))
+    return
+  }
+  const narrow = window.matchMedia("(max-width: 640px)").matches
+  const views = ["timeGridWeek", "dayGridMonth", "timeGridDay"]
+  const saved = store("calView")
+  app.cal = new FullCalendar.Calendar($("calendar"), {
+    initialView: views.includes(saved) ? saved : (narrow ? "timeGridDay" : "timeGridWeek"),
+    headerToolbar: { left: "prev,next today", center: "title", right: "dayGridMonth,timeGridWeek,timeGridDay" },
+    buttonText: { today: "today", month: "month", week: "week", day: "day" },
+    firstDay: 1,
+    nowIndicator: true,
+    allDaySlot: false,
+    height: Math.max(520, window.innerHeight - 220),
+    scrollTime: new Date(Date.now() - 2 * 3600 * 1000).toTimeString().slice(0, 5) + ":00",
+    eventDisplay: "block",
+    slotEventOverlap: false,
+    eventTimeFormat: { hour: "2-digit", minute: "2-digit", hour12: false },
+    slotLabelFormat: { hour: "2-digit", minute: "2-digit", hour12: false },
+    events: loadEvents,
+    eventDidMount: info => {
+      if (info.event.extendedProps.item) info.el.style.setProperty("--c", userColor(info.event.extendedProps.item.user))
+    },
+    eventClick: info => {
+      if (info.event.extendedProps.item) showInHistory(info.event.extendedProps.item)
+    },
+    datesSet: info => store("calView", info.view.type),
+  })
+  app.cal.render()
+}
+
+function showDetails(it) {
+  $("detTitle").innerHTML = `${dot(it.user)} ${esc(it.kind)} ${esc(it.id)}`
+  const rows = [
+    ["State", stateTags(it)],
+    ["Request", `${esc(it.request_gb)} GB`],
+    ["Grant", it.grant_gb == null ? "-" : `${esc(it.grant_gb)} GB`],
+    ...(manyCards() ? [["Card", it.card == null ? "not placed yet" : esc(gpuLabel(it.card))]] : []),
+    ["Start", esc(fmtTime(it.start))],
+    ["End", esc(fmtTime(it.end))],
+    ["Length", esc(span(it.start, it.end))],
+    ["Command", it.has_command ? "batch job with a command" : "no command (memory held for interactive use)"],
+    ["Note", esc(it.note || "-")],
+    ...(it.protect ? [["Protection asked", esc(it.protect)]] : []),
+    ["Times", esc(TZ)],
+  ]
+  if (it.mine) rows.push(["Owner", "you"])
+  $("detBody").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")
+  $("details").showModal()
+}
+
+function showInHistory(it) {
+  const age = Date.now() / 1000 - (it.end ?? it.start ?? Date.now() / 1000)
+  const need = SINCE.find(s => parseInt(s, 10) * 86400 > age + 3600)
+  if (!need) {
+    showDetails(it)
+    return
+  }
+  if (parseInt(need, 10) > parseInt($("histSince").value, 10)) $("histSince").value = need
+  const user = $("histMine").checked ? app.me : $("histUser").value
+  if (user && user !== it.user) {
+    $("histMine").checked = false
+    $("histUser").value = ""
+  }
+  app.histWant = { focus: it }
+  selectTab("history")
+  pushNav()
+}
+
+async function loadHistory() {
+  const want = app.histWant
+  app.histWant = null
+  const since = $("histSince").value
+  const user = $("histMine").checked ? app.me : $("histUser").value
+  const q = new URLSearchParams({ since })
+  if (user) q.set("user", user)
+  const seq = app.histSeq = (app.histSeq || 0) + 1
+  try {
+    const d = await api(`api/v1/history?${q}`)
+    if (seq !== app.histSeq || app.tab !== "history") return
+    showErr("histErr", null)
+    renderHistory(d.items || [], d.totals || [], want)
+  } catch (e) {
+    if (seq === app.histSeq) showErr("histErr", e)
+  }
+}
+
+function fillUserFilter() {
+  const sel = $("histUser")
+  const have = new Set([...sel.options].map(o => o.value))
+  for (const u of [...app.knownUsers].sort()) {
+    if (!have.has(u)) sel.add(new Option(u, u))
+  }
+}
+
+function renderHistory(items, totals, want) {
+  for (const it of items) app.knownUsers.add(it.user)
+  fillUserFilter()
+  app.histItems = new Map(items.map(it => [String(it.job_id), it]))
+  app.histList = items
+  const focus = want?.focus
+  const at = focus ? items.findIndex(it => String(it.job_id) === String(focus.id)) : -1
+  if (at >= 0) app.histOpen.add(String(focus.id))
+  app.histPageNo = at >= 0 ? Math.floor(at / HIST_PAGE) : want?.page ?? 0
+  renderHistoryPage()
+  const tcols = [{ label: "User" }, { label: "Claims", num: 1 }, { label: "Booked GB h", num: 1 }, { label: "Idle GB h", num: 1 }, { label: "Idle GB %", num: 1 },
+    { label: "Unreserved GB h", num: 1 }, { label: "Waste", num: 1, title: WASTE_TIP }]
+  const trows = totals.map(t => `<tr class="${t.user === app.me ? "me" : ""}"><td>${dot(t.user)}</td><td class="num">${esc(t.claims)}</td><td class="num">${gbn(t.booked_gb_hours)}</td>` +
+    `<td class="num">${gbn(t.idle_gb_hours)}</td><td class="num">${pct(t.idle_pct)}</td><td class="num">${gbn(t.unreserved_gb_hours)}</td>${wasteCell(t.waste)}</tr>`)
+  $("histTotals").innerHTML = table(tcols, trows, "No usage in this period")
+  if (want?.scroll != null) window.scrollTo(0, want.scroll)
+  replaceNav()
+  if (focus && at < 0) showDetails(focus)
+  if (at < 0) return
+  const tr = $("histTable").querySelector(`tr[data-job="${CSS.escape(String(focus.id))}"]`)
+  tr.scrollIntoView({ block: "center" })
+  tr.focus({ preventScroll: true })
+}
+
+function renderHistoryPage() {
+  const items = app.histList
+  const pages = Math.max(1, Math.ceil(items.length / HIST_PAGE))
+  app.histPageNo = Math.min(Math.max(0, app.histPageNo), pages - 1)
+  const first = app.histPageNo * HIST_PAGE
+  const shown = items.slice(first, first + HIST_PAGE)
+  const cols = [{ label: "" }, { label: "ID", num: 1 }, { label: "User" }, { label: "Kind" }, { label: "Request", num: 1 }, { label: "Avg grant", num: 1 },
+    { label: "Usage", num: 1 }, { label: "Idle", num: 1 }, { label: "SM idle", num: 1 }, { label: "Start" }, { label: "End" }, { label: "State" }]
+  const rows = shown.map(it => `<tr class="expandable ${it.user === app.me ? "me" : ""}" data-job="${esc(it.job_id)}" tabindex="0" aria-expanded="false">` +
+    `<td><span class="caret">+</span></td><td class="num">${esc(it.job_id)}</td><td>${dot(it.user)}</td><td>${esc(it.kind)}</td>` +
+    `<td class="num">${gb(it.request_mib)}</td><td class="num">${gb(it.grant_avg_mib)}</td><td class="num">${pct(it.usage_pct)}</td>` +
+    `<td class="num">${pct(it.idle_pct)}</td><td class="num">${pct(it.sm_idle_pct)}</td>` +
+    `<td>${fmtTime(it.start)}</td><td>${fmtTime(it.end)}</td>` +
+    `<td>${stateTags(it)}</td></tr>`)
+  $("histTable").innerHTML = table(cols, rows, "No claims or bookings in this period")
+  $("histPager").hidden = pages < 2
+  $("histPage").textContent = `${first + 1} to ${first + shown.length} of ${items.length}, page ${app.histPageNo + 1} of ${pages}`
+  $("histPrev").disabled = app.histPageNo === 0
+  $("histNext").disabled = app.histPageNo >= pages - 1
+  for (const tr of $("histTable").querySelectorAll("tr.expandable")) {
+    if (app.histOpen.has(tr.dataset.job)) toggleHistoryRow(tr)
+  }
+}
+
+function stepHistoryPage(delta) {
+  app.histPageNo += delta
+  renderHistoryPage()
+  pushNav()
+}
+
+function setExpanded(tr, open) {
+  tr.setAttribute("aria-expanded", String(open))
+  tr.querySelector(".caret").textContent = open ? "-" : "+"
+}
+
+function toggleRow(tr) {
+  const next = tr.nextElementSibling
+  if (tr.getAttribute("aria-expanded") === "true") {
+    if (next && next.classList.contains("detail")) next.remove()
+    setExpanded(tr, false)
+    return null
+  }
+  setExpanded(tr, true)
+  const det = document.createElement("tr")
+  det.className = "detail"
+  det.innerHTML = `<td colspan="${tr.children.length}"><div class="detailbox"><div class="note" hidden></div><p class="err"></p><div class="chart">Loading series</div></div></td>`
+  tr.after(det)
+  det.querySelector(".detailbox").style.width = `${tr.closest(".scroll").clientWidth - 16}px`
+  return det
+}
+
+function showNote(det, note) {
+  const el = det.querySelector(".note")
+  el.textContent = note ? `Note: ${note}` : ""
+  el.hidden = !note
+}
+
+function toggleHistoryRow(tr) {
+  const id = tr.dataset.job
+  const det = toggleRow(tr)
+  if (!det) {
+    app.histOpen.delete(id)
+    return
+  }
+  app.histOpen.add(id)
+  const it = app.histItems.get(id)
+  showNote(det, it?.note)
+  loadSeries(id, det, it)
+}
+
+function neverRan(it) {
+  return !it.polls && ENDED.includes(it.state)
+}
+
+async function loadSeries(id, det, it) {
+  const box = det.querySelector(".chart")
+  try {
+    const d = await api(`api/v1/history/${encodeURIComponent(id)}/series`)
+    drawSeries(box, d.items || [], it)
+  } catch (e) {
+    det.querySelector(".err").textContent = e.message
+    box.textContent = ""
+  }
+}
+
+function niceMax(v) {
+  if (v <= 0) return 1
+  const p = Math.pow(10, Math.floor(Math.log10(v)))
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p
+  return 10 * p
+}
+
+function timeTicks(t0, t1, width) {
+  const steps = [300, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400, 172800, 604800]
+  const want = Math.max(3, Math.floor(width / 70))
+  const step = steps.find(s => (t1 - t0) / s <= want) || steps[steps.length - 1]
+  const off = new Date(t0 * 1000).getTimezoneOffset() * 60
+  const out = []
+  for (let t = Math.ceil((t0 - off) / step) * step + off; t <= t1; t += step) out.push(t)
+  return { ticks: out, step }
+}
+
+function drawSeries(box, items, it) {
+  if (!items.length) {
+    const why = it && neverRan(it) ? `No samples, this ${it.kind} never started (${it.state})`
+      : it && ["pending", "approved"].includes(it.state) ? `No samples yet, this ${it.kind} has not started`
+      : it && !ENDED.includes(it.state) ? "No 5 minute bucket has closed yet for this job"
+      : "No 5 minute samples recorded for this job"
+    box.innerHTML = `<div class="empty">${esc(why)}</div>`
+    return
+  }
+  const W = Math.max(300, box.clientWidth || 600)
+  const ml = 46, mr = 12, h1 = 170, h2 = 64, gap = 30, top = 18
+  const y2top = top + h1 + gap, bottom = y2top + h2, H = bottom + 22
+  const t0 = items[0].ts, t1 = items[items.length - 1].ts + 300
+  const ymax = niceMax(Math.max(...items.map(i => Math.max(i.grant_mib, i.used_max_mib))) / 1024)
+  const x = t => ml + (t - t0) / (t1 - t0 || 1) * (W - ml - mr)
+  const y = mib => top + h1 - mib / 1024 / ymax * h1
+  const ys = p => y2top + h2 - p / 100 * h2
+  const mid = i => i.ts + 150
+  const line = (f, pick) => items.map((i, k) => `${k ? "L" : "M"}${x(i.ts).toFixed(1)},${f(pick(i)).toFixed(1)}H${x(i.ts + 300).toFixed(1)}`).join("")
+  const area = `M${x(t0).toFixed(1)},${y(0)}` + line(y, i => i.used_avg_mib).replace(/^M/, "L") + `L${x(t1).toFixed(1)},${y(0)}Z`
+  const grantPath = line(y, i => i.grant_mib)
+  const yt = [0, 0.25, 0.5, 0.75, 1].map(f => f * ymax)
+  const { ticks, step } = timeTicks(t0, t1, W - ml - mr)
+  const tl = t => fmtTime(t, step >= 86400 || new Date(t * 1000).getHours() === 0 && new Date(t * 1000).getMinutes() === 0)
+  const svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Memory and SM use per 5 minutes">
+    <g class="axis">
+      ${yt.map(v => `<line x1="${ml}" x2="${W - mr}" y1="${y(v * 1024)}" y2="${y(v * 1024)}"/><text x="${ml - 6}" y="${y(v * 1024) + 4}" text-anchor="end">${gbn(v)}</text>`).join("")}
+      <text x="${ml}" y="${top - 8}">GB</text>
+      ${[0, 50, 100].map(v => `<line x1="${ml}" x2="${W - mr}" y1="${ys(v)}" y2="${ys(v)}"/><text x="${ml - 6}" y="${ys(v) + 4}" text-anchor="end">${v}%</text>`).join("")}
+      <text x="${ml}" y="${y2top - 8}">SM utilization</text>
+      ${ticks.map(t => `<text x="${x(t)}" y="${H - 4}" text-anchor="middle">${esc(tl(t))}</text>`).join("")}
+    </g>
+    <path d="${area}" fill="var(--u0)" fill-opacity="0.22" stroke="none"/>
+    <path d="${line(y, i => i.used_avg_mib)}" fill="none" stroke="var(--u0)" stroke-width="2" stroke-linejoin="round"/>
+    <path d="${line(y, i => i.used_max_mib)}" fill="none" stroke="var(--u1)" stroke-width="2" stroke-linejoin="round"/>
+    <path d="${grantPath}" fill="none" stroke="var(--ink-2)" stroke-width="2" stroke-dasharray="5 3"/>
+    <path d="${line(ys, i => i.sm_avg_pct)}" fill="none" stroke="var(--u2)" stroke-width="2" stroke-linejoin="round"/>
+    <line class="xh" x1="0" x2="0" y1="${top}" y2="${bottom}" stroke="var(--muted)" stroke-width="1" visibility="hidden"/>
+    <rect class="hit" x="${ml}" y="${top}" width="${W - ml - mr}" height="${bottom - top}" fill="transparent"/>
+  </svg>`
+  box.innerHTML = `<div class="legend" style="margin: 0 0 6px">
+      <span><i style="background: var(--ink-2); height: 2px"></i>grant</span>
+      <span><i style="background: color-mix(in srgb, var(--u0) 35%, var(--surface)); border-top: 2px solid var(--u0)"></i>used avg</span>
+      <span><i style="background: var(--u1); height: 2px"></i>used max</span>
+      <span><i style="background: var(--u2); height: 2px"></i>SM avg</span>
+      <span class="tzlabel">5 minute buckets, ${esc(TZ)}</span>
+    </div>${svg}<div class="tip"></div>`
+  const svgEl = box.querySelector("svg"), xh = box.querySelector(".xh"), tip = box.querySelector(".tip")
+  const move = ev => {
+    const r = svgEl.getBoundingClientRect()
+    const px = (ev.clientX - r.left) * W / r.width
+    const t = t0 + (px - ml) / (W - ml - mr) * (t1 - t0)
+    const i = items[Math.max(0, Math.min(items.length - 1, Math.floor((t - t0) / 300)))]
+    const cx = x(mid(i))
+    xh.setAttribute("x1", cx)
+    xh.setAttribute("x2", cx)
+    xh.setAttribute("visibility", "visible")
+    tip.innerHTML = `<b>${esc(fmtTime(i.ts))}</b><br>grant ${gb(i.grant_mib)}<br>used avg ${gb(i.used_avg_mib)}<br>used max ${gb(i.used_max_mib)}<br>` +
+      `SM avg ${pct(i.sm_avg_pct)}<br>idle ${pct(i.idle_pct)}, SM idle ${pct(i.sm_idle_pct)}`
+    tip.style.display = "block"
+    const left = cx * r.width / W
+    tip.style.left = `${left + tip.offsetWidth + 16 > r.width ? left - tip.offsetWidth - 10 : left + 10}px`
+    tip.style.top = `${30}px`
+  }
+  const leave = () => {
+    xh.setAttribute("visibility", "hidden")
+    tip.style.display = "none"
+  }
+  const hit = box.querySelector(".hit")
+  hit.addEventListener("pointermove", move)
+  hit.addEventListener("pointerdown", move)
+  hit.addEventListener("pointerleave", leave)
+}
+
+const cores = m => m == null ? "-" : (m / 1000).toFixed(1)
+const minutesText = n => n ? fmtDur(n * 60) : "0"
+const stateMark = s => s === "down" ? "x " : s === "degraded" ? "! " : ""
+const stateBadge = s => `<span class="state st-${esc(s)}">${stateMark(s)}${esc(STATE_NAME[s] || s)}</span>`
+const cellsOf = (cols, vals) => vals.map((v, k) => `<td class="${cols[k].num ? "num" : ""}" data-label="${esc(cols[k].label)}">${v}</td>`).join("")
+
+function dayState(d) {
+  if (!d.up && !d.degraded && !d.down) return "unknown"
+  return d.down ? "down" : d.degraded ? "degraded" : "up"
+}
+
+function renderServerTiles(s) {
+  if (s.ts == null) {
+    $("serverTiles").innerHTML = tile("Data", "! no data yet", "the collector has not written a sample", "alert")
+    return
+  }
+  const used = s.mem_total_mib - s.mem_avail_mib
+  const nproc = s.cpu_total_milli / 1000
+  const busy = s.cpu_total_milli ? s.cpu_milli / s.cpu_total_milli * 100 : 0
+  const psi = s.psi_mem_full
+  $("serverTiles").innerHTML = [
+    tile("RAM used", gb(used), `of ${gb(s.mem_total_mib)}, ${Math.round(used / (s.mem_total_mib || 1) * 100)} %`),
+    tile("Swap used", gb(s.swap_used_mib), `of ${gb(s.swap_total_mib)}`),
+    tile("CPU", `${Math.round(busy)} %`, `${cores(s.cpu_milli)} of ${nproc} cores`),
+    tile("Load", s.load1.toFixed(2), `1 minute, ${nproc} cores`),
+    tile("Memory pressure", `${psi >= 10 ? "! " : ""}${psi.toFixed(1)} %`, "tasks stalled on memory", psi >= 10 ? "alert" : ""),
+    tile("Data", s.stale ? "! stale" : "fresh", `sampled ${fmtTime(s.ts, false)}`, s.stale ? "alert" : ""),
+  ].join("")
+}
+
+const hostLimits = h => ({ ram: h.mem_total_mib / 1024 || undefined, cpu: h.cpu_total_milli / 1000 || undefined })
+
+function bucketOf(points) {
+  let b = 0
+  for (let k = 1; k < points.length; k++) {
+    const d = points[k].t - points[k - 1].t
+    if (d > 0 && (!b || d < b)) b = d
+  }
+  return b || 300
+}
+
+function renderHostCharts(s, since) {
+  const span = { "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400 }[since]
+  const t1 = Date.now() / 1000
+  const ram = (s.series || []).map(r => ({ t: r.ts, v: (r.mem_total_mib - r.mem_avail_mib) / 1024, note: `swap ${gb(r.swap_used_mib)}` }))
+  const cpu = (s.series || []).map(r => ({ t: r.ts, v: r.cpu_milli / 1000, note: `load ${r.load1.toFixed(2)}` }))
+  const limits = hostLimits(s)
+  lineChart($("hostRam"), { title: "RAM used", unit: "GB", fmt: v => `${gbn(v)} GB`, t0: t1 - span, t1, ymax: limits.ram,
+    bucket: bucketOf(ram), empty: "No host samples in this period", series: [{ name: "RAM used", color: "var(--u0)", points: ram }] })
+  lineChart($("hostCpu"), { title: "CPU busy", unit: "cores", fmt: v => `${v.toFixed(1)} cores`, t0: t1 - span, t1,
+    ymax: limits.cpu,
+    bucket: bucketOf(cpu), empty: "No host samples in this period", series: [{ name: "CPU busy", color: "var(--u0)", points: cpu }] })
+}
+
+function renderUptime(hosts) {
+  app.uptime = new Map(hosts.map(h => [h.host, new Map(h.days.map(d => [d.day, d]))]))
+  if (!hosts.length) {
+    $("uptime").innerHTML = `<div class="empty">No uptime checks recorded yet</div>`
+    $("incidents").innerHTML = table([], [], "No incidents")
+    return
+  }
+  const rows = hosts.map(h => {
+    const label = h.up_pct == null ? "no data" : `${h.up_pct.toFixed(2)} %`
+    const sub = h.up_pct == null ? "" : ` <small>up</small>`
+    const cells = h.days.map(d => {
+      const st = dayState(d)
+      return `<div class="cell ${st}" tabindex="0" data-host="${esc(h.host)}" data-day="${esc(d.day)}" aria-label="${esc(`${h.host} ${d.day}: ${STATE_NAME[st]}`)}"></div>`
+    }).join("")
+    const first = h.days[0]?.day || "", last = h.days[h.days.length - 1]?.day || ""
+    return `<div class="uprow"><div class="uphost"><b>${esc(h.host)}</b><span class="big">${esc(label)}${sub}</span></div>` +
+      `<div><div class="strip">${cells}</div><div class="stripscale"><span>${esc(first)}</span><span>${esc(last)}</span></div></div></div>`
+  })
+  $("uptime").innerHTML = rows.join("") + `<div class="tip"></div>`
+  const cols = [{ label: "Host" }, { label: "Start" }, { label: "End" }, { label: "Duration" }, { label: "State" }, { label: "Reason" }]
+  const now = Date.now() / 1000
+  const incidents = hosts.flatMap(h => h.incidents.map(i => ({ ...i, host: h.host }))).sort((a, b) => b.start - a.start).slice(0, 50)
+  const body = incidents.map(i => `<tr>${cellsOf(cols, [esc(i.host), esc(fmtTime(i.start)), i.end > now - 120 ? "ongoing" : esc(fmtTime(i.end)),
+    esc(span(i.start, i.end)), stateBadge(i.state), esc(i.reason)])}</tr>`)
+  $("incidents").innerHTML = table(cols, body, "No incidents in the last 30 days")
+}
+
+function showCellTip(cell) {
+  if (!cell) return
+  const box = $("uptime"), tip = box.querySelector(".tip")
+  const d = app.uptime?.get(cell.dataset.host)?.get(cell.dataset.day)
+  if (!tip || !d) return
+  tip.innerHTML = `<b>${esc(cell.dataset.host)}, ${esc(cell.dataset.day)} UTC</b><br>up ${minutesText(d.up)}<br>degraded ${minutesText(d.degraded)}<br>` +
+    `down ${minutesText(d.down)}<br>no data ${minutesText(d.unknown)}`
+  tip.style.display = "block"
+  const b = box.getBoundingClientRect(), c = cell.getBoundingClientRect()
+  const left = c.left - b.left + c.width / 2
+  tip.style.left = `${Math.max(0, Math.min(left - tip.offsetWidth / 2, b.width - tip.offsetWidth))}px`
+  tip.style.top = `${c.top - b.top - tip.offsetHeight - 6}px`
+}
+
+function hideCellTip() {
+  const tip = $("uptime").querySelector(".tip")
+  if (tip) tip.style.display = "none"
+}
+
+async function loadServer(withUptime) {
+  const since = $("serverSince").value
+  const seq = app.serverSeq = (app.serverSeq || 0) + 1
+  const wantUptime = withUptime || Date.now() / 1000 - app.uptimeAt > UPTIME_EVERY_S
+  const [s, u] = await Promise.allSettled([api(`api/v1/server?since=${encodeURIComponent(since)}`), wantUptime ? api("api/v1/uptime?since=30d") : Promise.resolve(null)])
+  if (seq !== app.serverSeq) return
+  if (s.status === "fulfilled") {
+    showErr("serverErr", null)
+    renderServerTiles(s.value)
+    renderHostCharts(s.value, since)
+  } else {
+    showErr("serverErr", s.reason)
+  }
+  if (u.status === "rejected") showErr("uptimeErr", u.reason)
+  else if (u.value) {
+    showErr("uptimeErr", null)
+    app.uptimeAt = Date.now() / 1000
+    renderUptime(u.value.hosts || [])
+  }
+}
+
+function lineChart(box, o) {
+  const live = o.series.filter(s => s.points.length)
+  if (!live.length) {
+    box.innerHTML = `${o.title ? `<h3>${esc(o.title)}</h3>` : ""}<div class="empty">${esc(o.empty)}</div>`
+    return
+  }
+  const W = Math.max(300, box.clientWidth || 600)
+  const ml = 46, mr = 12, top = 14, h = 170, bottom = top + h, H = bottom + 22
+  const ymax = o.ymax || niceMax(Math.max(...live.flatMap(s => s.points.map(p => p.v))))
+  const x = t => ml + (t - o.t0) / (o.t1 - o.t0 || 1) * (W - ml - mr)
+  const y = v => bottom - Math.min(v, ymax) / ymax * h
+  const times = [...new Set(live.flatMap(s => s.points.map(p => p.t)))].sort((a, b) => a - b)
+  const { ticks, step } = timeTicks(o.t0, o.t1, W - ml - mr)
+  const tl = t => fmtTime(t, step >= 86400 || new Date(t * 1000).getHours() === 0 && new Date(t * 1000).getMinutes() === 0)
+  const gap = o.bucket * 1.5
+  const path = s => s.points.map((p, k) => `${k && p.t - s.points[k - 1].t <= gap ? "L" : "M"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join("")
+  const lone = s => s.points.filter((p, k) => (k === 0 || p.t - s.points[k - 1].t > gap) && (k === s.points.length - 1 || s.points[k + 1].t - p.t > gap))
+  const yt = [0, 0.25, 0.5, 0.75, 1].map(f => f * ymax)
+  const picked = o.picked != null && o.picked >= o.t0 && o.picked <= o.t1
+    ? `<line x1="${x(o.picked)}" x2="${x(o.picked)}" y1="${top}" y2="${bottom}" stroke="var(--ink-2)" stroke-width="1" stroke-dasharray="3 3"/>` : ""
+  const svg = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(o.title || "Chart")}">
+    <g class="axis">
+      ${yt.map(v => `<line x1="${ml}" x2="${W - mr}" y1="${y(v)}" y2="${y(v)}"/><text x="${ml - 6}" y="${y(v) + 4}" text-anchor="end">${esc(gbn(v))}</text>`).join("")}
+      <text x="${ml}" y="${top - 4}">${esc(o.unit)}</text>
+      ${ticks.map(t => `<text x="${x(t)}" y="${H - 4}" text-anchor="middle">${esc(tl(t))}</text>`).join("")}
+    </g>
+    ${live.map(s => `<path d="${path(s)}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round"/>` +
+      lone(s).map(p => `<circle cx="${x(p.t).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="3" fill="${s.color}"/>`).join("")).join("")}
+    ${picked}
+    <line class="xh" x1="0" x2="0" y1="${top}" y2="${bottom}" stroke="var(--muted)" stroke-width="1" visibility="hidden"/>
+    <rect class="hit${o.onpick ? " pickable" : ""}" x="${ml}" y="${top}" width="${W - ml - mr}" height="${bottom - top}" fill="transparent"/>
+  </svg>`
+  const legend = live.length > 1 ? `<div class="legend" style="margin: 0 0 6px">${live.map(s =>
+    `<span><i class="line" style="background: ${s.color}"></i>${esc(s.name)}</span>`).join("")}</div>` : ""
+  box.innerHTML = `${o.title ? `<h3>${esc(o.title)}</h3>` : ""}${legend}${svg}<div class="tip"></div>`
+  const svgEl = box.querySelector("svg"), xh = box.querySelector(".xh"), tip = box.querySelector(".tip")
+  const nearest = ev => {
+    const r = svgEl.getBoundingClientRect()
+    const t = o.t0 + ((ev.clientX - r.left) * W / r.width - ml) / (W - ml - mr) * (o.t1 - o.t0)
+    return times.reduce((best, c) => Math.abs(c - t) < Math.abs(best - t) ? c : best, times[0])
+  }
+  const move = ev => {
+    const t = nearest(ev), r = svgEl.getBoundingClientRect()
+    const cx = x(t)
+    xh.setAttribute("x1", cx)
+    xh.setAttribute("x2", cx)
+    xh.setAttribute("visibility", "visible")
+    const rows = live.map(s => [s, s.points.find(p => p.t === t)]).filter(([, p]) => p).sort(([, a], [, b]) => b.v - a.v)
+    tip.innerHTML = `<b>${esc(fmtTime(t))}</b>` + rows.map(([s, p]) =>
+      `<br><i style="display: inline-block; width: 12px; height: 2px; vertical-align: middle; margin-right: 6px; background: ${s.color}"></i><b>${esc(o.fmt(p.v))}</b> ${esc(s.name)}` +
+      (p.note ? ` <span class="note">${esc(p.note)}</span>` : "")).join("")
+    tip.style.display = "block"
+    const left = cx * r.width / W
+    tip.style.left = `${left + tip.offsetWidth + 16 > r.width ? left - tip.offsetWidth - 10 : left + 10}px`
+    tip.style.top = `${30}px`
+  }
+  const leave = () => {
+    xh.setAttribute("visibility", "hidden")
+    tip.style.display = "none"
+  }
+  const hit = box.querySelector(".hit")
+  hit.addEventListener("pointermove", move)
+  hit.addEventListener("pointerdown", move)
+  hit.addEventListener("pointerleave", leave)
+  if (o.onpick) hit.addEventListener("click", ev => o.onpick(nearest(ev)))
+}
+
+function usageColors(names) {
+  const taken = new Set(), out = new Map()
+  for (const n of names) {
+    const slot = app.slots.get(n)
+    if (slot !== undefined && !taken.has(slot)) {
+      out.set(n, slot)
+      taken.add(slot)
+    }
+  }
+  for (const n of names) {
+    if (out.has(n)) continue
+    let slot = 0
+    while (taken.has(slot)) slot++
+    out.set(n, slot)
+    taken.add(slot)
+    app.slots.set(n, slot)
+  }
+  return out
+}
+
+function usageSeries(rows, order, avg, max, scale, withTotal) {
+  const shown = order.slice(0, USAGE_TOP)
+  const colors = usageColors([...shown].sort())
+  const mine = new Map(shown.map(n => [n, []]))
+  const other = new Map(), total = new Map()
+  for (const r of rows) {
+    const pt = { t: r.ts, v: r[avg] / scale, note: `peak ${r[max] / scale >= 100 ? Math.round(r[max] / scale) : (r[max] / scale).toFixed(1)}` }
+    if (!order.includes(r.user)) continue
+    total.set(r.ts, { t: r.ts, v: (total.get(r.ts)?.v || 0) + pt.v })
+    if (mine.has(r.user)) mine.get(r.user).push(pt)
+    else other.set(r.ts, { t: r.ts, v: (other.get(r.ts)?.v || 0) + pt.v })
+  }
+  const series = shown.map(n => ({ name: n, color: `var(--u${colors.get(n)})`, points: mine.get(n) }))
+  if (order.length > USAGE_TOP) series.push({ name: `Other (${order.length - USAGE_TOP} users, summed)`, color: "var(--system)", points: [...other.values()] })
+  if (withTotal && order.length > 1) series.push({ name: "Total", color: "var(--ink)", points: [...total.values()] })
+  return series
+}
+
+function renderDisk(disk, t0, t1) {
+  const users = disk.users || [], series = disk.series || []
+  const colors = usageColors(users.slice(0, USAGE_TOP).map(u => u.user).sort())
+  const dot = name => `<span class="dot" style="--c: ${colors.has(name) ? `var(--u${colors.get(name)})` : "var(--system)"}"></span>${esc(name)}`
+  const filesystems = [...new Set(users.flatMap(u => Object.keys(u.fs)))].sort()
+  const cols = [{ label: "User" }, { label: "Total", num: 1 }, { label: "Own files", num: 1 }, { label: "Container files", num: 1, title: "owned by the user's rootless container ids, not charged to the quota" },
+    ...filesystems.map(fs => ({ label: fs, num: 1 })), { label: "Quota" }]
+  const quota = u => u.quota ? `${gb(u.quota.used_mib)} of ${gb(u.quota.soft_mib)}` : "-"
+  const rows = users.map(u => `<tr class="${u.user === app.me ? "me" : ""}">${cellsOf(cols, [dot(u.user), gb(u.total_mib), gb(u.own_mib), gb(u.container_mib),
+    ...filesystems.map(fs => gb(u.fs[fs] ?? 0)), esc(quota(u))])}</tr>`)
+  $("usageDisk").innerHTML = table(cols, rows, "No disk readings recorded")
+  $("diskWhen").textContent = disk.ts == null ? "" : `at ${fmtTime(disk.ts)}, sorted by total`
+  const bucket = bucketOf([...new Map(series.map(r => [r.ts, { t: r.ts }])).values()])
+  lineChart($("usageDiskChart"), { t0, t1, bucket, unit: "GB", fmt: v => `${gbn(v)} GB`, empty: "No disk readings in this period",
+    series: usageSeries(series, users.map(u => u.user), "disk_avg_mib", "disk_max_mib", 1024) })
+}
+
+function renderUsage(d, since) {
+  const users = d.users || []
+  const ramColors = usageColors(users.slice(0, USAGE_TOP).map(u => u.user).sort())
+  const dot = name => `<span class="dot" style="--c: ${ramColors.has(name) ? `var(--u${ramColors.get(name)})` : "var(--system)"}"></span>${esc(name)}`
+  const cols = [{ label: "User" }, { label: "Peak RAM", num: 1 }, { label: "Avg RAM", num: 1 }, { label: "Peak swap", num: 1 }, { label: "Avg swap", num: 1 },
+    { label: "Peak CPU", num: 1, title: "cores" }, { label: "Avg CPU", num: 1, title: "cores" }]
+  const rows = users.map(u => `<tr class="${u.user === app.me ? "me" : ""}">${cellsOf(cols, [dot(u.user), gb(u.anon_peak_mib), gb(u.anon_avg_mib), gb(u.swap_peak_mib),
+    gb(u.swap_avg_mib), `${cores(u.cpu_peak_milli)} cores`, `${cores(u.cpu_avg_milli)} cores`])}</tr>`)
+  $("usageUsers").innerHTML = table(cols, rows, "No usage rows in this period")
+  const span = { "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400 }[since]
+  const t1 = Date.now() / 1000
+  const series = d.series || []
+  const bucket = bucketOf([...new Map(series.map(r => [r.ts, { t: r.ts }])).values()])
+  const byCpu = [...users].sort((a, b) => b.cpu_peak_milli - a.cpu_peak_milli || (a.user < b.user ? -1 : 1)).map(u => u.user)
+  const common = { t0: t1 - span, t1, bucket, onpick: t => {
+    app.usageTs = t
+    loadUsage()
+  }, picked: app.usageTs, empty: "No usage rows in this period" }
+  const limits = hostLimits(d.host || {})
+  lineChart($("usageRam"), { ...common, ymax: limits.ram, unit: "GB", fmt: v => `${gbn(v)} GB`, series: usageSeries(series, users.map(u => u.user), "anon_avg_mib", "anon_max_mib", 1024, true) })
+  lineChart($("usageCpu"), { ...common, ymax: limits.cpu, unit: "cores", fmt: v => `${v.toFixed(1)} cores`, series: usageSeries(series, byCpu, "cpu_avg_milli", "cpu_max_milli", 1000, true) })
+  renderDisk(d.disk || {}, t1 - span, t1)
+  const top = d.top || []
+  const tcols = [{ label: "User" }, { label: "#", num: 1 }, { label: "PID", num: 1 }, { label: "Name" }, { label: "RSS", num: 1 }, { label: "Age" }, { label: "CPU", num: 1 }]
+  $("usageTop").innerHTML = table(tcols, top.map(t => `<tr>${cellsOf(tcols, [dot(t.user), esc(t.place), esc(t.pid), esc(t.name), gb(t.rss_mib),
+    esc(fmtDur(t.age_s)), `${cores(t.cpu_milli)} cores`])}</tr>`), "No process snapshots recorded")
+  $("topWhen").textContent = top.length ? `at ${fmtTime(top[0].ts)}` : ""
+  $("topLatest").hidden = app.usageTs == null
+  app.usageEvents = { events: d.events || [], dot }
+  renderEvents()
+}
+
+function renderEvents() {
+  const { events, dot } = app.usageEvents
+  const ecols = [{ label: "Time" }, { label: "Event" }, { label: "User" }, { label: "Detail" }]
+  const kinds = { stall: ["degraded", "memory stall"], oom_kill: ["down", "OOM kill"], reboot: ["degraded", "reboot"] }
+  const shown = new Set()
+  $("usageEvents").innerHTML = table(ecols, events.map(e => {
+    const [st, name] = kinds[e.kind] || ["unknown", e.kind]
+    const cells = [esc(fmtTime(e.ts)), `<span class="state st-${st}">${stateMark(st)}${esc(name)}</span>`, e.user ? dot(e.user) : "-", esc(e.detail || "-")]
+    if (e.kind === "reboot") return `<tr>${cellsOf(ecols, ["<span class=\"caret\"></span>" + cells[0], ...cells.slice(1)])}</tr>`
+    const id = String(e.snapshot ?? Math.floor(e.ts))
+    const open = app.eventOpen.has(id)
+    const row = `<tr class="expandable" data-event="${esc(id)}" tabindex="0" aria-expanded="${open}">${cellsOf(ecols, [`<span class="caret">${open ? "-" : "+"}</span>` + cells[0], ...cells.slice(1)])}</tr>`
+    if (!open || shown.has(id)) return row
+    shown.add(id)
+    return `${row}<tr class="detail"><td colspan="${ecols.length}"><div class="detailbox">${snapshotHtml(app.eventOpen.get(id), dot)}</div></td></tr>`
+  }), "No memory stalls, OOM kills or reboots in this period")
+}
+
+function snapshotHtml(s, dot) {
+  if (s === null) return `<div class="note">Loading processes...</div>`
+  if (s.error) return `<p class="err">${esc(s.error)}</p>`
+  const when = s.taken ? fmtTime(s.taken) : "no time recorded"
+  const head = s.source === "scan"
+    ? `Last scan before the stall, ${esc(when)}: ${gb(s.mem_avail_mib)} available, ${gb(s.swap_used_mib)} swap used, load ${esc(gbn(s.load1))}, memory pressure ${esc(gbn(s.psi_mem_full))} %.`
+    : `No snapshot was taken for this event. Nearest 5 minute rollup, ${esc(when)}, top 5 per user only.`
+  const rows = [...s.processes].sort((a, b) => b.rss_mib - a.rss_mib)
+  const pcols = [{ label: "User" }, { label: "PID", num: 1 }, { label: "Name" }, { label: "RSS", num: 1 }, { label: "Grew 5 min", num: 1 }, { label: "Age" }, { label: "CPU", num: 1 }, { label: "State" }]
+  const body = rows.map(p => `<tr class="${p.killed ? "killed" : ""}">${cellsOf(pcols, [dot(p.user), esc(p.pid ?? "-"), esc(p.name), gb(p.rss_mib),
+    p.grew_mib == null ? "-" : `${p.grew_mib > 0 ? "+" : ""}${gb(p.grew_mib)}`, p.age_s == null ? "-" : esc(fmtDur(p.age_s)), p.cpu_milli == null ? "-" : `${cores(p.cpu_milli)} cores`,
+    p.killed ? `<span class="state st-down">${stateMark("down")}killed</span>${p.absent ? ` <span class="note">size at the kill, not in this scan</span>` : ""}` : ""])}</tr>`)
+  const ccols = [{ label: "User" }, { label: "Command" }, { label: "Count", num: 1 }, { label: "RSS", num: 1 }]
+  const commands = (s.commands || []).length ? `<h3>Largest commands per user</h3><div class="scroll stack">${table(ccols, s.commands.map(c => `<tr>${cellsOf(ccols, [dot(c.user), esc(c.name), esc(c.count), gb(c.rss_mib)])}</tr>`), "")}</div>` : ""
+  const more = s.not_listed ? `<div class="note">${esc(s.not_listed)} smaller processes not listed.</div>` : ""
+  const killed = rows.filter(p => p.killed).map(p => `${esc(p.name)} (${esc(p.user)}, ${gb(p.rss_mib)})`).join(", ")
+  const lost = killed ? `<p><span class="state st-down">${stateMark("down")}killed</span> ${killed}</p>` : ""
+  return `<div class="note">${head}</div>${lost}<h3>Processes by RSS</h3><div class="scroll stack processes">${table(pcols, body, "No processes recorded")}</div>${more}${commands}`
+}
+
+async function toggleEvent(id) {
+  if (app.eventOpen.has(id)) {
+    app.eventOpen.delete(id)
+    renderEvents()
+    return
+  }
+  app.eventOpen.set(id, null)
+  renderEvents()
+  try {
+    app.eventOpen.set(id, await api(`api/v1/admin/events/${id}`))
+  } catch (e) {
+    app.eventOpen.set(id, { error: e.message })
+  }
+  if (app.eventOpen.has(id)) renderEvents()
+}
+
+async function loadUsage() {
+  if (!app.admin) return
+  const since = $("usageSince").value
+  const q = new URLSearchParams({ since })
+  if (app.usageTs != null) q.set("ts", String(app.usageTs))
+  const seq = app.usageSeq = (app.usageSeq || 0) + 1
+  try {
+    const d = await api(`api/v1/admin/usage?${q}`)
+    if (seq !== app.usageSeq) return
+    showErr("usageErr", null)
+    renderUsage(d, since)
+  } catch (e) {
+    if (seq === app.usageSeq) showErr("usageErr", e)
+  }
+}
+
+async function loadApprovals() {
+  if (!app.admin) return
+  const seq = app.apprSeq = (app.apprSeq || 0) + 1
+  const [p, d] = await Promise.allSettled([api("api/v1/admin/pending"), api("api/v1/admin/decisions?since=30d")])
+  if (seq !== app.apprSeq) return
+  if (p.status === "fulfilled") {
+    showErr("apprErr", null)
+    if (document.querySelector(".review .pop:not([hidden])")) $("pendingCount").textContent = String((p.value.items || []).length)
+    else renderPending(p.value.items || [])
+  } else {
+    showErr("apprErr", p.reason)
+  }
+  if (d.status === "fulfilled") {
+    showErr("decErr", null)
+    renderDecisions(d.value.items || [])
+  } else {
+    showErr("decErr", d.reason)
+  }
+}
+
+function renderPending(items) {
+  const badge = $("pendingCount")
+  badge.textContent = String(items.length)
+  badge.hidden = !items.length
+  const cards = app.state?.cards || []
+  const multi = cards.length > 1
+  const cols = [{ label: "ID", num: 1 }, { label: "Requester" }, { label: "GB", num: 1 }, ...(multi ? [{ label: "Card" }] : []), { label: "Window" }, { label: "Note" },
+    { label: "Overlap", num: 1 }, { label: "Requester, 30 days" }, { label: "Decision" }]
+  const rows = items.map(it => {
+    const r = it.requester_30d || {}
+    const card = multi ? cards.find(c => c.index === it.card) : cards[0]
+    const pool = card ? card.pool_mib / 1024 : null
+    const above = pool ? `, above the ${gbn(pool)} GB pool${multi ? ` of ${gpuLabel(it.card)}` : ""}` : multi ? ", above the pool of every card" : ", above the pool"
+    const why = it.fits ? "" : `<span class="fits-no">Cannot approve. With approved bookings this window would hold ${esc(it.overlap_gb)} GB${above}.</span>`
+    const cells = [
+      [`${esc(it.id)}`, "num"],
+      [dot(it.user), ""],
+      [`${esc(it.request_gb)}`, "num"],
+      ...(multi ? [[it.card == null ? "-" : `${esc(gpuLabel(it.card))}<br><span class="note">proposed</span>`, ""]] : []),
+      [`${esc(fmtTime(it.start))}<br><span class="note">to ${esc(fmtTime(it.end))}, ${esc(span(it.start, it.end))}, starts ${countdown(it.start)}</span>`, ""],
+      [esc(it.note || "-") + (it.protect ? `<br><span class="note">Protection asked: ${esc(it.protect)}</span>` : ""), "wrap"],
+      [`${esc(it.overlap_gb)} GB<br><span class="note">${it.fits ? "fits" : "does not fit"}</span>`, "num"],
+      [`${esc(r.bookings ?? 0)} bookings<br><span class="note">${gbn(r.booked_gb_hours)} GB h, ${pct(r.idle_pct)} idle</span>`, ""],
+      [reviewChip(it, why), ""],
+    ]
+    return `<tr data-id="${esc(it.id)}">${cells.map(([html, cls], k) => `<td class="${cls}" data-label="${esc(cols[k].label)}">${html}</td>`).join("")}</tr>`
+  })
+  $("pending").innerHTML = table(cols, rows, "No bookings are waiting for approval")
+}
+
+function reviewChip(it, why) {
+  const name = `review-${esc(it.id)}`
+  return `<div class="review"><button type="button" class="chip" data-act="open" aria-haspopup="true" aria-expanded="false">Review<i class="caret"></i></button>` +
+    `<div class="pop" hidden role="dialog" aria-label="Review booking ${esc(it.id)}"><h4>Review booking ${esc(it.id)} of ${esc(it.user)}</h4>` +
+    `<label class="${it.fits ? "" : "off"}"><input type="radio" name="${name}" value="approve"${it.fits ? " checked" : " disabled"}><b>Approve</b>` +
+    `<span>${it.fits ? "Holds the memory for the window. The requester gets mail." : why}</span></label>` +
+    (it.protect ? `<label class="${it.fits ? "" : "off"}"><input type="radio" name="${name}" value="protect"${it.fits ? "" : " disabled"}><b>Approve protected</b>` +
+      `<span>${it.fits ? "Approves and protects it from VRAM slashing, it keeps the full booking even while it uses less. The requester gets mail." : why}</span></label>` : "") +
+    `<label><input type="radio" name="${name}" value="deny"${it.fits ? "" : " checked"}><b>Decline</b>` +
+    `<span>Cancels the request. The reason is mailed to the requester.</span></label>` +
+    `<textarea aria-label="reason" placeholder="${it.fits ? "Reason, optional" : "Reason, required"}"></textarea>` +
+    `<div class="foot"><span class="rowerr"></span><button type="button" class="primary" data-act="submit">Submit review</button></div></div></div>`
+}
+
+function closeReviews(except) {
+  for (const pop of document.querySelectorAll(".review .pop:not([hidden])")) {
+    if (pop === except) continue
+    pop.hidden = true
+    pop.previousElementSibling.setAttribute("aria-expanded", "false")
+  }
+}
+
+function placeReview(chip, pop) {
+  const r = chip.getBoundingClientRect()
+  const w = pop.offsetWidth, h = pop.offsetHeight
+  const below = r.bottom + 6 + h <= window.innerHeight || r.top - 6 - h < 0
+  pop.style.top = `${below ? r.bottom + 6 : r.top - 6 - h}px`
+  pop.style.left = `${Math.max(16, Math.min(r.right - w, window.innerWidth - w - 16))}px`
+}
+
+function toggleReview(chip) {
+  const pop = chip.nextElementSibling
+  closeReviews(pop)
+  pop.hidden = !pop.hidden
+  chip.setAttribute("aria-expanded", String(!pop.hidden))
+  if (pop.hidden) return
+  placeReview(chip, pop)
+  pop.querySelector("input:checked, textarea").focus({ preventScroll: true })
+}
+
+function reviewChoice(pop) {
+  const act = pop.querySelector("input[type=radio]:checked").value
+  pop.querySelector("textarea").placeholder = act === "deny" ? "Reason, required" : "Reason, optional"
+  return act
+}
+
+async function decide(pop) {
+  const tr = pop.closest("tr")
+  const act = reviewChoice(pop)
+  const reason = pop.querySelector("textarea").value.trim()
+  const err = pop.querySelector(".rowerr")
+  if (act === "deny" && !reason) {
+    err.textContent = "Write a reason to decline."
+    pop.querySelector("textarea").focus()
+    return
+  }
+  const submit = pop.querySelector("button[data-act=submit]")
+  submit.disabled = true
+  err.textContent = ""
+  try {
+    const body = { ...(reason ? { reason } : {}), ...(act === "protect" ? { protected: true } : {}), expect: "pending" }
+    await api(`api/v1/admin/bookings/${encodeURIComponent(tr.dataset.id)}/${act === "deny" ? "deny" : "approve"}`, { body })
+    pop.hidden = true
+    await loadApprovals()
+  } catch (e) {
+    err.textContent = e.message
+    submit.disabled = false
+  }
+}
+
+const MAINT_SOON = 14 * 86400
+const MAINT_ACTION = { trim: "trim to end before the window start", cancel: "cancel", deny: "deny" }
+
+function maintBannerHtml(w, host) {
+  if (w.state === "active") return `<p class="active">${esc(host)} is down for maintenance until ${esc(fmtTime(w.end))}: ${esc(w.reason)}</p>`
+  const sameDay = new Date(w.start * 1000).toDateString() === new Date(w.end * 1000).toDateString()
+  return `<p>Maintenance ${esc(fmtTime(w.start))} to ${esc(fmtTime(w.end, !sameDay))}: ${esc(w.reason)}. ` +
+    "New logins are refused, everyone is logged out and running jobs are cancelled when it starts. Claims and bookings across it are refused.</p>"
+}
+
+function renderMaintenance(windows) {
+  const now = Date.now() / 1000
+  const host = app.state?.host || "the box"
+  const shown = windows.filter(w => w.state === "active" || (w.state === "scheduled" && w.start - now <= MAINT_SOON))
+  const html = shown.map(w => maintBannerHtml(w, host)).join("")
+  if ($("maintBanner").innerHTML !== html) $("maintBanner").innerHTML = html
+  const sig = JSON.stringify(windows)
+  if (app.maintSig === sig) return
+  app.maintSig = sig
+  if (app.cal) app.cal.refetchEvents()
+  if (app.admin) renderMaintList(windows)
+}
+
+function renderMaintList(windows) {
+  const cols = [{ label: "ID", num: 1 }, { label: "State" }, { label: "From" }, { label: "Until" }, { label: "Reason" }, { label: "By" }, { label: "" }]
+  const rows = windows.map(w => `<tr data-id="${esc(w.id)}"><td class="num">${esc(w.id)}</td><td>${stateTag(w.state)}</td>` +
+    `<td>${esc(fmtTime(w.start))}</td><td>${esc(fmtTime(w.end))}</td><td class="wrap">${esc(w.reason)}</td><td>${esc(w.actor)}</td>` +
+    `<td><button type="button" class="danger" data-act="${w.state === "active" ? "end" : "cancel"}">${w.state === "active" ? "End now" : "Cancel"}</button></td></tr>`)
+  $("maintList").innerHTML = table(cols, rows, "No maintenance is scheduled")
+}
+
+function isoLocal(v) {
+  const off = -new Date(v).getTimezoneOffset()
+  const pad = n => String(Math.floor(Math.abs(n))).padStart(2, "0")
+  return `${v.length === 16 ? v + ":00" : v}${off < 0 ? "-" : "+"}${pad(off / 60)}:${pad(off % 60)}`
+}
+
+function maintBody(plan) {
+  const reason = $("maintReason").value.trim()
+  const len = $("maintFor").value.trim()
+  const now = $("maintNow").checked
+  if (!now && !$("maintFrom").value) throw new Error("Pick a start time or tick now.")
+  if (!len) throw new Error("Write a length such as 4h.")
+  if (!reason) throw new Error("Write a reason.")
+  return { from: now ? "now" : isoLocal($("maintFrom").value), for: len, reason, plan }
+}
+
+function syncMaintForm() {
+  $("maintCancelRow").hidden = !app.maintConflicts
+  if (!app.maintConflicts) $("maintCancel").checked = false
+  $("maintSchedule").disabled = !!app.maintConflicts && !$("maintCancel").checked
+  $("maintFrom").disabled = $("maintNow").checked
+}
+
+function resetMaintPlan() {
+  app.maintConflicts = false
+  $("maintPlan").innerHTML = ""
+  syncMaintForm()
+}
+
+function renderMaintPlan(res) {
+  const w = res.window
+  const cs = res.conflicts || []
+  const cols = [{ label: "Item" }, { label: "User" }, { label: "State" }, { label: "Times" }, { label: "Request", num: 1 }, { label: "What will happen" }]
+  const rows = cs.map(c => `<tr><td>${esc(c.kind)} ${esc(c.id)}</td><td>${dot(c.user)}</td><td>${stateTag(c.state)}</td>` +
+    `<td>${esc(fmtTime(c.start))} to ${esc(fmtTime(c.end))}</td><td class="num">${esc(c.request_gb)} GB</td><td>${esc(MAINT_ACTION[c.action] || c.action)}</td></tr>`)
+  $("maintPlan").innerHTML = `<p class="note">Window ${esc(fmtTime(w.start))} to ${esc(fmtTime(w.end))}, ${esc(span(w.start, w.end))}</p>` +
+    table(cols, rows, "No claims or bookings overlap")
+  app.maintConflicts = cs.length > 0
+  syncMaintForm()
+}
+
+async function checkMaintenance() {
+  showErr("maintErr", null)
+  try {
+    renderMaintPlan(await api("api/v1/admin/maintenance", { body: maintBody(true) }))
+  } catch (e) {
+    showErr("maintErr", e)
+  }
+}
+
+async function scheduleMaintenance() {
+  showErr("maintErr", null)
+  $("maintSchedule").disabled = true
+  try {
+    await api("api/v1/admin/maintenance", { body: { ...maintBody(false), cancel_overlapping: $("maintCancel").checked } })
+    $("maintForm").reset()
+    resetMaintPlan()
+    await loadState()
+  } catch (e) {
+    showErr("maintErr", e)
+  }
+  syncMaintForm()
+}
+
+async function endMaintenance(id, act) {
+  if (!confirm(`${act === "end" ? "End" : "Cancel"} maintenance window ${id}?`)) return
+  showErr("maintErr", null)
+  try {
+    await api(`api/v1/admin/maintenance/${encodeURIComponent(id)}?expect=${act === "end" ? "active" : "scheduled"}`, { method: "DELETE" })
+  } catch (e) {
+    showErr("maintErr", e)
+  }
+  await loadState()
+}
+
+function renderDecisions(items) {
+  const cols = [{ label: "Time" }, { label: "Job", num: 1 }, { label: "Decision" }, { label: "By" }, { label: "Reason" }]
+  const rows = [...items].sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0)).map(d => `<tr><td>${esc(fmtTime(d.ts))}</td><td class="num">${esc(d.job_id)}</td>` +
+    `<td>${stateTag(d.decision)}</td><td>${esc(d.actor)}</td><td class="wrap">${esc(d.reason || "-")}</td></tr>`)
+  $("decisions").innerHTML = table(cols, rows, "No decisions in the last 30 days")
+}
+
+function every(name, ms, fn) {
+  clearInterval(app.timers[name])
+  app.timers[name] = setInterval(fn, ms)
+}
+
+function poll(name, fn) {
+  return async () => {
+    if (document.hidden || app.busy[name]) return
+    app.busy[name] = true
+    try {
+      await fn()
+    } finally {
+      app.busy[name] = false
+    }
+  }
+}
+
+async function slowPoll() {
+  if (app.tab === "calendar" && app.cal) app.cal.refetchEvents()
+  if (app.tab === "server") await loadServer(false)
+  if (app.tab === "usage") await loadUsage()
+  if (app.admin) await loadApprovals()
+}
+
+function wire() {
+  for (const b of document.querySelectorAll("nav [data-tab]")) b.addEventListener("click", () => {
+    selectTab(b.dataset.tab)
+    pushNav()
+  })
+  $("theme").addEventListener("click", cycleTheme)
+  $("usageEvents").addEventListener("click", ev => {
+    const tr = ev.target.closest("tr[data-event]")
+    if (tr) toggleEvent(tr.dataset.event)
+  })
+  $("usageEvents").addEventListener("keydown", ev => {
+    const tr = ev.target.closest("tr[data-event]")
+    if (tr && (ev.key === "Enter" || ev.key === " ")) {
+      ev.preventDefault()
+      toggleEvent(tr.dataset.event)
+    }
+  })
+  $("serverSince").addEventListener("change", () => {
+    store("serverSince", $("serverSince").value)
+    loadServer(false)
+  })
+  $("usageSince").addEventListener("change", () => {
+    store("usageSince", $("usageSince").value)
+    app.usageTs = null
+    loadUsage()
+  })
+  $("topLatest").addEventListener("click", () => {
+    app.usageTs = null
+    loadUsage()
+  })
+  const uptime = $("uptime")
+  uptime.addEventListener("pointerover", ev => showCellTip(ev.target.closest(".cell")))
+  uptime.addEventListener("focusin", ev => showCellTip(ev.target.closest(".cell")))
+  uptime.addEventListener("pointerleave", hideCellTip)
+  uptime.addEventListener("focusout", hideCellTip)
+  $("histSince").addEventListener("change", () => {
+    store("histSince", $("histSince").value)
+    loadHistory()
+    pushNav()
+  })
+  $("histUser").addEventListener("change", () => {
+    $("histMine").checked = false
+    loadHistory()
+    pushNav()
+  })
+  $("histMine").addEventListener("change", () => {
+    loadHistory()
+    pushNav()
+  })
+  $("histPrev").addEventListener("click", () => stepHistoryPage(-1))
+  $("histNext").addEventListener("click", () => stepHistoryPage(1))
+  for (const [id, toggle] of [["histTable", toggleHistoryRow], ["jobs", toggleJobRow]]) {
+    $(id).addEventListener("click", ev => {
+      const tr = ev.target.closest("tr.expandable")
+      if (!tr) return
+      toggle(tr)
+      pushNav()
+    })
+    $(id).addEventListener("keydown", ev => {
+      const tr = ev.target.closest("tr.expandable")
+      if (tr && (ev.key === "Enter" || ev.key === " ")) {
+        ev.preventDefault()
+        toggle(tr)
+        pushNav()
+      }
+    })
+  }
+  $("maintList").addEventListener("click", ev => {
+    const b = ev.target.closest("button[data-act]")
+    if (b) endMaintenance(b.closest("tr").dataset.id, b.dataset.act)
+  })
+  $("maintCheck").addEventListener("click", checkMaintenance)
+  $("maintSchedule").addEventListener("click", scheduleMaintenance)
+  $("maintCancel").addEventListener("change", syncMaintForm)
+  $("maintForm").addEventListener("input", resetMaintPlan)
+  $("pending").addEventListener("click", ev => {
+    const b = ev.target.closest("button[data-act]")
+    if (b && b.dataset.act === "open") toggleReview(b)
+    if (b && b.dataset.act === "submit") decide(b.closest(".pop"))
+  })
+  $("pending").addEventListener("change", ev => {
+    const pop = ev.target.closest(".pop")
+    if (pop) reviewChoice(pop)
+  })
+  document.addEventListener("click", ev => { if (!ev.target.closest(".review")) closeReviews(null) })
+  document.addEventListener("keydown", ev => { if (ev.key === "Escape") closeReviews(null) })
+  window.addEventListener("resize", () => closeReviews(null))
+  document.addEventListener("scroll", ev => { if (!ev.target.closest || !ev.target.closest(".pop")) closeReviews(null) }, true)
+  window.addEventListener("popstate", ev => {
+    if (ev.state) {
+      applyNav(ev.state)
+      return
+    }
+    selectTab(location.hash.slice(1))
+    replaceNav()
+  })
+}
+
+async function start() {
+  applyTheme(store("theme") || "auto")
+  const tzText = `Times in ${TZ}`
+  for (const id of ["tz", "calTz", "histTz", "apprTz", "usageTz", "incTz", "maintTz"]) $(id).textContent = tzText
+  for (const [id, key, def] of [["serverSince", "serverSince", "24h"], ["usageSince", "usageSince", "24h"]]) {
+    $(id).value = RANGES.includes(store(key)) ? store(key) : def
+  }
+  const since = store("histSince")
+  if (SINCE.includes(since)) $("histSince").value = since
+  else $("histSince").value = "30d"
+  wire()
+  syncMaintForm()
+  await loadMe()
+  await loadState()
+  history.scrollRestoration = "manual"
+  if (history.state?.tab) applyNav(history.state)
+  else selectTab(location.hash.slice(1) || store("tab") || "now")
+  replaceNav()
+  window.addEventListener("scroll", saveScroll, { passive: true })
+  const pollState = poll("state", loadState)
+  const pollSlow = poll("slow", slowPoll)
+  every("state", 2000, pollState)
+  every("tick", 1000, tick)
+  every("slow", 30000, pollSlow)
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) return
+    pollState()
+    pollSlow()
+  })
+  if (app.admin && app.tab !== "approvals") loadApprovals()
+}
+
+start()
+</script>
+</body>
+</html>

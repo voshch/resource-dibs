@@ -1,0 +1,8 @@
+[Unit]
+Description=Read a Google Chat space for booking approvals
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=30s
+AccuracySec=5s
+[Install]
+WantedBy=timers.target

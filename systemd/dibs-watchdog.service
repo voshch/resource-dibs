@@ -1,0 +1,15 @@
+[Unit]
+Description=Share GPU memory between bookings, claims and unreserved use
+After=slurmd.service mariadb.service
+[Service]
+OOMScoreAdjust=-900
+EnvironmentFile=/etc/dibs/watchdog.env
+ExecStart=/usr/local/sbin/dibs-watchdog $DIBS_WATCHDOG_ARGS
+Restart=always
+RestartSec=10
+RuntimeDirectory=dibs-watchdog
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+StateDirectory=dibs-watchdog
+[Install]
+WantedBy=multi-user.target
