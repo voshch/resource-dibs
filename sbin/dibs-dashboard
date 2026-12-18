@@ -824,8 +824,16 @@ def user_uid(name):
 
 
 def load_config(path):
+    """DEFAULTS overlaid with the file, SystemExit when groups lacks a key or is not lists of names."""
     cfg = dict(DEFAULTS)
     cfg.update(load_json(path, {}) if path else {})
+    groups, keys = cfg["groups"], sorted(DEFAULTS["groups"])
+    if (
+        not isinstance(groups, dict)
+        or sorted(groups) != keys
+        or not all(isinstance(v, list) and all(isinstance(g, str) for g in v) for v in groups.values())
+    ):
+        raise SystemExit(f"{path}: groups needs exactly the keys {', '.join(keys)}, each a list of group names")
     return cfg
 
 

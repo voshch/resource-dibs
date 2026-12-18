@@ -688,7 +688,7 @@ def test_configured_cli_name_reaches_server_messages():
         )[0]
         assert "Approve: rig approve 7" in text
 
-    with_server(check, cli_name="rig", groups={"users": [MY_GROUP], "admins": [MY_GROUP]})
+    with_server(check, cli_name="rig", groups={"users": [MY_GROUP], "mesh": [], "admins": [MY_GROUP]})
 
 
 TCP_HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
@@ -1315,7 +1315,7 @@ class Server:
             "slurm": False,
             "db": None,
             "tailscale": False,
-            "groups": {"users": [MY_GROUP], "admins": ["dibs-test-no-such-group"]},
+            "groups": {"users": [MY_GROUP], "mesh": [], "admins": ["dibs-test-no-such-group"]},
             "admin_users": [],
         }
         cfg.update(overrides)
@@ -1634,7 +1634,7 @@ def test_admin_without_plan_is_told_to_use_the_shell():
         status, out = request(s.unix(), "POST", "/api/v1/claims", {"gb": 10, "for": "1h", "plan": True})
         assert status == 200 and out["minutes"] == 60
 
-    with_server(check, groups={"users": [MY_GROUP], "admins": [MY_GROUP]})
+    with_server(check, groups={"users": [MY_GROUP], "mesh": [], "admins": [MY_GROUP]})
 
 
 def test_registration_validates_before_looking_up_the_job():
@@ -2816,7 +2816,9 @@ def test_http_server_routes_need_a_user_of_the_box_and_answer_empty_without_a_da
             status, err = request(s.unix(), "GET", path)
             assert status == 403 and "not a user of this box" in err["error"], path
 
-    with_server(stranger, groups={"users": ["dibs-test-no-such-group"], "admins": ["dibs-test-no-such-group"]})
+    with_server(
+        stranger, groups={"users": ["dibs-test-no-such-group"], "mesh": [], "admins": ["dibs-test-no-such-group"]}
+    )
 
 
 def test_events_get_the_snapshot_of_the_stall_they_fall_in():
@@ -3234,7 +3236,7 @@ def test_box_users_are_listed_members_and_primary_members_of_the_user_groups_onc
         dict(
             gd.load_config(None),
             tailscale=False,
-            groups={"users": [MY_GROUP, "dibs-test-no-such-group", MY_GROUP], "admins": []},
+            groups={"users": [MY_GROUP, "dibs-test-no-such-group", MY_GROUP], "mesh": [], "admins": []},
         )
     )
     primary = {p.pw_name for p in pwd.getpwall() if p.pw_gid == group.gr_gid}
@@ -3340,7 +3342,7 @@ def test_http_maintenance_create_change_cancel_and_end():
             "maintenance 3 ended",
         ]
 
-    with_server(check, admin_users=[ME], groups={"users": ["dibs-test-no-such-group"], "admins": []})
+    with_server(check, admin_users=[ME], groups={"users": ["dibs-test-no-such-group"], "mesh": [], "admins": []})
 
 
 def test_http_maintenance_mails_every_user_for_scheduled_windows_only():
@@ -3377,7 +3379,7 @@ def test_http_maintenance_mails_every_user_for_scheduled_windows_only():
         check,
         admin_users=[ME],
         dashboard_url="https://gpu.example/",
-        groups={"users": [group.gr_name, "dibs-test-no-such-group", group.gr_name], "admins": []},
+        groups={"users": [group.gr_name, "dibs-test-no-such-group", group.gr_name], "mesh": [], "admins": []},
     )
 
 
@@ -3758,6 +3760,20 @@ def test_outbox_clears_a_directory_with_files_in_it():
         finally:
             os.close(fd)
         assert not list((tmp / "box").iterdir()) and (tmp / "keep" / "file").exists()
+
+
+def test_groups_without_every_key_stop_the_start():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "dashboard.json"
+        for groups in ({"users": ["lab"]}, {"users": ["lab"], "mesh": [], "admins": "staff"}, ["lab"]):
+            path.write_text(json.dumps({"groups": groups}))
+            try:
+                gd.load_config(str(path))
+                raise AssertionError(f"started with {groups}")
+            except SystemExit as e:
+                assert "admins, mesh, users" in str(e), groups
+        path.write_text(json.dumps({"groups": {"users": ["lab"], "mesh": [], "admins": ["staff"]}}))
+        assert gd.load_config(str(path))["groups"]["admins"] == ["staff"]
 
 
 if __name__ == "__main__":
