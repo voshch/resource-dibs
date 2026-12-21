@@ -4,7 +4,7 @@ Versions follow [semantic versioning](https://semver.org). Settings, hook format
 the API under `/api/v1` and the database schema change incompatibly only in a new
 major version. Its entry here says how to move.
 
-## Unreleased
+## 1.1.0
 
 - The RAM figures in the Usage tab include shared memory, and the graph adds the system
   and kernel so its total matches the Server tab. Load `sql/schema.sql` again before

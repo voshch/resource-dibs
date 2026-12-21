@@ -25,7 +25,7 @@ import urllib.parse
 CLIENT_CONF = "/etc/dibs/client.json"
 CLI = "dibs"
 SOCKET = "/run/dibs/api.sock"
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 SBATCH = "/usr/bin/sbatch"
 SBATCH_TIMEOUT_S = 120
 PREFIX = "/api/v1"
