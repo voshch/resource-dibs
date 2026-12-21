@@ -59,7 +59,7 @@ OOM_RE = re.compile(
     r"file-rss:\d+kB, shmem-rss:\d+kB, UID:(\d+) "
 )
 
-Entry = namedtuple("Entry", "uid key anon file swap cpu_usec stall_usec")
+Entry = namedtuple("Entry", "uid key anon file shmem swap cpu_usec stall_usec")
 Proc = namedtuple("Proc", "uid pid start rss name age_s cpu_milli")
 Event = namedtuple("Event", "ts kind user detail epoch pid name rss_mib")
 Scan = namedtuple("Scan", "ts procs users mem_avail_mib swap_used_mib psi_mem_full load1")
@@ -71,7 +71,8 @@ HostSample = namedtuple(
 
 INSERT_SQL = {
     "user_usage": "INSERT IGNORE INTO user_usage (ts, user, anon_avg_mib, anon_max_mib, file_avg_mib, swap_avg_mib, "
-    "swap_max_mib, cpu_avg_milli, cpu_max_milli, mem_stall_ms) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+    "swap_max_mib, cpu_avg_milli, cpu_max_milli, mem_stall_ms, shmem_avg_mib, ram_max_mib) "
+    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
     "top_processes": "INSERT IGNORE INTO top_processes (ts, user, place, pid, name, rss_mib, age_s, cpu_milli) "
     "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
     "host_samples": "INSERT IGNORE INTO host_samples (ts, load1, cpu_milli, cpu_total_milli, mem_total_mib, "
@@ -138,7 +139,7 @@ def parse_pressure(text):
 
 
 def read_cgroup(path):
-    """(anon, file, swap, cpu_usec, stall_usec) of one cgroup directory, None when it vanished."""
+    """(anon, file, shmem, swap, cpu_usec, stall_usec) of one cgroup directory, None when it vanished."""
     stat = read_text(os.path.join(path, "memory.stat"))
     if stat is None:
         return None
@@ -149,6 +150,7 @@ def read_cgroup(path):
     return (
         mem.get("anon", 0),
         mem.get("file", 0),
+        mem.get("shmem", 0),
         swap.get("swap", 0),
         cpu.get("usage_usec", 0),
         psi.get("full", {}).get("total", 0),
@@ -207,7 +209,7 @@ class Rollup:
         self.users = {}
 
     def user(self, uid):
-        return self.users.setdefault(uid, {"anon": [], "file": 0, "swap": [], "cpu": [], "stall": 0})
+        return self.users.setdefault(uid, {"anon": [], "file": 0, "shmem": [], "swap": [], "cpu": [], "stall": 0})
 
     def add(self, entries, prev, elapsed):
         """Add one sample, prev maps entry key to the previous (cpu_usec, stall_usec), elapsed in seconds."""
@@ -217,18 +219,20 @@ class Rollup:
             self.cpu_samples += 1
         per_uid = {}
         for e in entries:
-            u = per_uid.setdefault(e.uid, [0, 0, 0, 0, 0])
+            u = per_uid.setdefault(e.uid, [0, 0, 0, 0, 0, 0])
             u[0] += e.anon
             u[1] += e.file
-            u[2] += e.swap
+            u[2] += e.shmem
+            u[3] += e.swap
             old = prev.get(e.key) if have_prev else None
             if old:
-                u[3] += max(0, e.cpu_usec - old[0])
-                u[4] += max(0, e.stall_usec - old[1])
-        for uid, (anon, file, swap, cpu_delta, stall_delta) in per_uid.items():
+                u[4] += max(0, e.cpu_usec - old[0])
+                u[5] += max(0, e.stall_usec - old[1])
+        for uid, (anon, file, shmem, swap, cpu_delta, stall_delta) in per_uid.items():
             acc = self.user(uid)
             acc["anon"].append(anon)
             acc["file"] += file
+            acc["shmem"].append(shmem)
             acc["swap"].append(swap)
             if have_prev:
                 acc["cpu"].append(cpu_delta / elapsed / 1000)
@@ -253,6 +257,8 @@ class Rollup:
                     round(sum(acc["cpu"]) / nc),
                     round(max(acc["cpu"], default=0)),
                     round(acc["stall"] / 1000),
+                    round(sum(acc["shmem"]) / n / MIB),
+                    round(max(map(sum, zip(acc["anon"], acc["shmem"]))) / MIB),
                 )
             )
         return rows

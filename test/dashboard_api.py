@@ -2568,6 +2568,7 @@ def test_schema_moves_the_samples_key_to_the_card_once():
         "CREATE TABLE IF NOT EXISTS ",
         "ALTER TABLE bookings ADD COLUMN IF NOT EXISTS ",
         "ALTER TABLE samples ADD COLUMN IF NOT EXISTS ",
+        "ALTER TABLE user_usage ADD COLUMN IF NOT EXISTS ",
         "ALTER TABLE server_events MODIFY kind ENUM(",
         "SET @samples_key = (SELECT IF(COUNT(*) = 0, ",
         "PREPARE samples_key FROM @samples_key",
@@ -2904,6 +2905,7 @@ def test_http_admin_usage_answers_every_section_and_checks_its_arguments():
                 "top": [],
                 "events": [],
                 "host": {},
+                "host_series": [],
                 "disk": {"ts": None, "users": [], "series": []},
             },
         )

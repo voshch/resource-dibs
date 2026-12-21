@@ -61,8 +61,12 @@ CREATE TABLE IF NOT EXISTS user_usage (
   cpu_avg_milli INT NOT NULL,            -- 1000 = one core
   cpu_max_milli INT NOT NULL,
   mem_stall_ms INT NOT NULL,             -- memory.pressure full total over the bucket
+  shmem_avg_mib INT NULL,                -- tmpfs and shared memory, part of file, NULL = not recorded
+  ram_max_mib INT NULL,                  -- highest anon plus shmem, NULL = not recorded
   PRIMARY KEY (ts, user)
 );
+ALTER TABLE user_usage ADD COLUMN IF NOT EXISTS shmem_avg_mib INT NULL;
+ALTER TABLE user_usage ADD COLUMN IF NOT EXISTS ram_max_mib INT NULL;
 CREATE TABLE IF NOT EXISTS top_processes (
   ts DATETIME NOT NULL,                  -- rollup bucket start, UTC
   user VARCHAR(64) NOT NULL,

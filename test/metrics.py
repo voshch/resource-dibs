@@ -46,8 +46,8 @@ def write(path, text):
     path.write_text(text)
 
 
-def make_cgroup(path, anon=0, file=0, swap=0, cpu_usec=0, stall=0, pressure=True):
-    write(path / "memory.stat", f"anon {anon}\nfile {file}\nkernel 1\n")
+def make_cgroup(path, anon=0, file=0, shmem=0, swap=0, cpu_usec=0, stall=0, pressure=True):
+    write(path / "memory.stat", f"anon {anon}\nfile {file}\nshmem {shmem}\nkernel 1\n")
     write(path / "memory.swap.current", f"{swap}\n")
     write(path / "cpu.stat", f"usage_usec {cpu_usec}\nuser_usec 1\nsystem_usec 2\n")
     if pressure:
@@ -88,8 +88,8 @@ def make_proc(proc, pid, comm, cmdline, rss_pages, ticks=(100, 50), start=1000):
     (base / "cmdline").write_bytes(b"\0".join(a.encode() for a in cmdline) + b"\0")
 
 
-def entry(uid=1, key="k", anon=0, file=0, swap=0, cpu=0, stall=0):
-    return sm.Entry(uid, key, anon, file, swap, cpu, stall)
+def entry(uid=1, key="k", anon=0, file=0, shmem=0, swap=0, cpu=0, stall=0):
+    return sm.Entry(uid, key, anon, file, shmem, swap, cpu, stall)
 
 
 def test_slice_parsing_survives_a_vanished_file():
@@ -157,7 +157,7 @@ def test_slurm_job_skips_its_root_slurmstepd_when_finding_the_owner():
 
 
 def test_cgroup_missing_from_the_previous_sample_adds_no_lifetime_cpu():
-    entry = sm.Entry(UID, "/cg/a", 0, 0, 0, 5_000_000_000, 7_000_000)
+    entry = sm.Entry(UID, "/cg/a", 0, 0, 0, 0, 5_000_000_000, 7_000_000)
     acc = sm.Rollup(0)
     acc.add([entry], {"/cg/other": (0, 0)}, 10)
     assert acc.users[UID]["cpu"] == [0] and acc.users[UID]["stall"] == 0
@@ -205,11 +205,22 @@ def test_rollup_row_has_average_and_maximum():
         acc.add([e], prev, 10 if prev else 0)
         prev = sm.keyed_totals([e])
     (row,) = acc.rows(lambda uid: "alice")
-    ts, user, anon_avg, anon_max, file_avg, swap_avg, swap_max, cpu_avg, cpu_max, stall = row
+    ts, user, anon_avg, anon_max, file_avg, swap_avg, swap_max, cpu_avg, cpu_max, stall, _, _ = row
     assert ts == dt.datetime(2023, 11, 14, 22, 15, 0) and user == "alice"
     assert (anon_avg, anon_max, file_avg, swap_avg, swap_max) == (200, 300, 20, 100, 200)
     assert cpu_max == 400 and cpu_avg == round((400 + 200) / 2)
     assert stall == 50
+
+
+def test_rollup_row_has_shared_memory_and_the_peak_of_both_together():
+    root, proc = tmp_path(), tmp_path()
+    acc = sm.Rollup(0)
+    for anon, shmem in ((300, 10), (100, 250)):
+        make_cgroup(root / f"user.slice/user-{UID}.slice", anon=anon * MIB, file=400 * MIB, shmem=shmem * MIB)
+        acc.add(sm.read_entries(str(root), str(proc)), None, 0)
+    (row,) = acc.rows()
+    assert row[-2:] == (130, 350)
+    assert sm.INSERT_SQL["user_usage"].count("%s") == len(row)
 
 
 def test_user_absent_from_some_samples_averages_over_all_of_them():
@@ -405,8 +416,8 @@ def test_pressure_state_reads_memory_swap_pressure_and_load():
 
 
 def test_user_totals_add_slices_and_jobs_of_one_user():
-    a = sm.Entry(5, "/a", 10, 0, 1, 0, 0)
-    b = sm.Entry(5, "/b", 20, 0, 2, 0, 0)
+    a = sm.Entry(5, "/a", 10, 0, 0, 1, 0, 0)
+    b = sm.Entry(5, "/b", 20, 0, 0, 2, 0, 0)
     assert sm.user_totals([a, b]) == {5: (30, 3)}
 
 

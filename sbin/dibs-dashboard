@@ -140,6 +140,8 @@ KILL_DETAIL = re.compile(r"^(?P<name>.*) (?P<size>\d+(?:\.\d+)?) (?P<unit>GB|MB)
 STATES = ("up", "degraded", "down", "unknown")
 CHECK_LABEL = {"ssh": "ssh", "web": "dashboard"}
 BUCKET_SQL = "FLOOR(TIMESTAMPDIFF(SECOND, %s, ts) / %s)"
+RAM_AVG_SQL = "CAST(ROUND(AVG(anon_avg_mib + COALESCE(shmem_avg_mib, 0))) AS SIGNED)"
+RAM_MAX_SQL = "MAX(COALESCE(ram_max_mib, anon_max_mib))"
 WASTE_HALF_LIFE_S = 7 * 86400
 WASTE_WINDOW_S = 70 * 86400
 WASTE_MIN_GB_HOURS = 50
@@ -2780,17 +2782,24 @@ def get_admin_usage(app, ident, query, body):
     users = app.db_query(
         "SELECT `user`, MAX(anon_max_mib) AS anon_peak_mib, CAST(ROUND(AVG(anon_avg_mib)) AS SIGNED) AS anon_avg_mib, "
         "MAX(swap_max_mib) AS swap_peak_mib, CAST(ROUND(AVG(swap_avg_mib)) AS SIGNED) AS swap_avg_mib, "
-        "MAX(cpu_max_milli) AS cpu_peak_milli, CAST(ROUND(AVG(cpu_avg_milli)) AS SIGNED) AS cpu_avg_milli "
-        f"FROM user_usage WHERE {where} GROUP BY `user` ORDER BY anon_peak_mib DESC, `user`",
+        "MAX(cpu_max_milli) AS cpu_peak_milli, CAST(ROUND(AVG(cpu_avg_milli)) AS SIGNED) AS cpu_avg_milli, "
+        f"{RAM_MAX_SQL} AS ram_peak_mib, {RAM_AVG_SQL} AS ram_avg_mib "
+        f"FROM user_usage WHERE {where} GROUP BY `user` ORDER BY ram_peak_mib DESC, `user`",
         wargs,
     )
     rows = app.db_query(
         f"SELECT {BUCKET_SQL} AS b, `user`, CAST(ROUND(AVG(anon_avg_mib)) AS SIGNED) AS anon_avg_mib, "
         "MAX(anon_max_mib) AS anon_max_mib, CAST(ROUND(AVG(swap_avg_mib)) AS SIGNED) AS swap_avg_mib, "
         "MAX(swap_max_mib) AS swap_max_mib, CAST(ROUND(AVG(cpu_avg_milli)) AS SIGNED) AS cpu_avg_milli, "
-        f"MAX(cpu_max_milli) AS cpu_max_milli FROM user_usage WHERE {where} GROUP BY b, `user` "
+        f"MAX(cpu_max_milli) AS cpu_max_milli, {RAM_MAX_SQL} AS ram_max_mib, {RAM_AVG_SQL} AS ram_avg_mib "
+        f"FROM user_usage WHERE {where} GROUP BY b, `user` "
         f"ORDER BY b, `user` LIMIT {USAGE_MAX}",
         (utc(since), bucket_s, *wargs),
+    )
+    host_rows = app.db_query(
+        f"SELECT {BUCKET_SQL} AS b, CAST(ROUND(AVG(mem_total_mib - mem_avail_mib)) AS SIGNED) AS mem_used_mib "
+        "FROM host_samples WHERE ts >= %s GROUP BY b ORDER BY b",
+        (utc(since), bucket_s, utc(since)),
     )
     pick = "SELECT MIN(ts) FROM top_processes WHERE ts >= %s" if top_from else "SELECT MAX(ts) FROM top_processes"
     top = app.db_query(
@@ -2821,6 +2830,7 @@ def get_admin_usage(app, ident, query, body):
         "top": top,
         "events": attach_snapshots(events, snapshots),
         "host": limits[0] if limits else {},
+        "host_series": bucket_rows(host_rows, since, bucket_s),
         "disk": {
             "ts": disk[0]["ts"] if disk else None,
             "users": disk_summary(disk),

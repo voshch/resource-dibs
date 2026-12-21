@@ -451,7 +451,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
       <div class="scroll stack" id="usageUsers"></div>
     </div>
     <div class="card">
-      <h2>RAM over time per user <small>average per bucket, click to list the top processes then</small></h2>
+      <h2>RAM over time per user <small>program and shared memory, average per bucket, total as on the Server tab, click to list the top processes then</small></h2>
       <div class="chart" id="usageRam"></div>
     </div>
     <div class="card">
@@ -1421,9 +1421,20 @@ function usageSeries(rows, order, avg, max, scale, withTotal) {
     else other.set(r.ts, { t: r.ts, v: (other.get(r.ts)?.v || 0) + pt.v })
   }
   const series = shown.map(n => ({ name: n, color: `var(--u${colors.get(n)})`, points: mine.get(n) }))
-  if (order.length > USAGE_TOP) series.push({ name: `Other (${order.length - USAGE_TOP} users, summed)`, color: "var(--system)", points: [...other.values()] })
+  if (order.length > USAGE_TOP) series.push({ name: "Others", color: "var(--system)", points: [...other.values()] })
   if (withTotal && order.length > 1) series.push({ name: "Total", color: "var(--ink)", points: [...total.values()] })
   return series
+}
+
+function ramSeries(rows, order, host) {
+  const sums = new Map()
+  for (const r of rows) sums.set(r.ts, (sums.get(r.ts) || 0) + r.ram_avg_mib)
+  const both = host.filter(h => sums.has(h.ts))
+  return [
+    ...usageSeries(rows, order, "ram_avg_mib", "ram_max_mib", 1024),
+    { name: "System and kernel", color: "var(--muted)", points: both.map(h => ({ t: h.ts, v: Math.max(0, h.mem_used_mib - sums.get(h.ts)) / 1024 })) },
+    { name: "Total used", color: "var(--ink)", points: both.map(h => ({ t: h.ts, v: h.mem_used_mib / 1024 })) },
+  ]
 }
 
 function renderDisk(disk, t0, t1) {
@@ -1449,7 +1460,7 @@ function renderUsage(d, since) {
   const dot = name => `<span class="dot" style="--c: ${ramColors.has(name) ? `var(--u${ramColors.get(name)})` : "var(--system)"}"></span>${esc(name)}`
   const cols = [{ label: "User" }, { label: "Peak RAM", num: 1 }, { label: "Avg RAM", num: 1 }, { label: "Peak swap", num: 1 }, { label: "Avg swap", num: 1 },
     { label: "Peak CPU", num: 1, title: "cores" }, { label: "Avg CPU", num: 1, title: "cores" }]
-  const rows = users.map(u => `<tr class="${u.user === app.me ? "me" : ""}">${cellsOf(cols, [dot(u.user), gb(u.anon_peak_mib), gb(u.anon_avg_mib), gb(u.swap_peak_mib),
+  const rows = users.map(u => `<tr class="${u.user === app.me ? "me" : ""}">${cellsOf(cols, [dot(u.user), gb(u.ram_peak_mib), gb(u.ram_avg_mib), gb(u.swap_peak_mib),
     gb(u.swap_avg_mib), `${cores(u.cpu_peak_milli)} cores`, `${cores(u.cpu_avg_milli)} cores`])}</tr>`)
   $("usageUsers").innerHTML = table(cols, rows, "No usage rows in this period")
   const span = { "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400 }[since]
@@ -1462,7 +1473,7 @@ function renderUsage(d, since) {
     loadUsage()
   }, picked: app.usageTs, empty: "No usage rows in this period" }
   const limits = hostLimits(d.host || {})
-  lineChart($("usageRam"), { ...common, ymax: limits.ram, unit: "GB", fmt: v => `${gbn(v)} GB`, series: usageSeries(series, users.map(u => u.user), "anon_avg_mib", "anon_max_mib", 1024, true) })
+  lineChart($("usageRam"), { ...common, ymax: limits.ram, unit: "GB", fmt: v => `${gbn(v)} GB`, series: ramSeries(series, users.map(u => u.user), d.host_series || []) })
   lineChart($("usageCpu"), { ...common, ymax: limits.cpu, unit: "cores", fmt: v => `${v.toFixed(1)} cores`, series: usageSeries(series, byCpu, "cpu_avg_milli", "cpu_max_milli", 1000, true) })
   renderDisk(d.disk || {}, t1 - span, t1)
   const top = d.top || []
