@@ -390,13 +390,18 @@ dd { margin: 0; overflow-wrap: anywhere; }
 
   <section id="tab-history" hidden>
     <p class="err" id="histErr"></p>
+    <div class="controls">
+      <label>Since <select id="histSince"><option value="7d">7 days</option><option value="30d">30 days</option><option value="90d">90 days</option></select></label>
+      <label>User <select id="histUser"><option value="">all users</option></select></label>
+      <label><input type="checkbox" id="histMine"> mine only</label>
+      <span class="tzlabel" id="histTz"></span>
+    </div>
     <div class="card">
-      <div class="controls">
-        <label>Since <select id="histSince"><option value="7d">7 days</option><option value="30d">30 days</option><option value="90d">90 days</option></select></label>
-        <label>User <select id="histUser"><option value="">all users</option></select></label>
-        <label><input type="checkbox" id="histMine"> mine only</label>
-        <span class="tzlabel" id="histTz"></span>
-      </div>
+      <h2>Active claims and bookings</h2>
+      <div class="scroll" id="histActive"></div>
+    </div>
+    <div class="card">
+      <h2>Past and upcoming claims and bookings</h2>
       <div class="scroll" id="histTable"></div>
       <div class="pager" id="histPager" hidden>
         <button type="button" id="histPrev">Previous</button>
@@ -702,6 +707,7 @@ async function loadState() {
     for (const c of st.cards || []) for (const u of Object.keys(c.users || {})) app.knownUsers.add(u)
     renderNow(st)
     renderMaintenance(st.maintenance || [])
+    refreshHistory()
     showErr("nowErr", null)
     tick()
   } catch (e) {
@@ -849,6 +855,10 @@ function syncJobs(ids) {
   }
 }
 
+function byEnd(a, b) {
+  return (a.end ?? Infinity) - (b.end ?? Infinity) || 0
+}
+
 function byStart(a, b) {
   return (a.start ?? Infinity) - (b.start ?? Infinity) || 0
 }
@@ -986,10 +996,32 @@ async function loadHistory() {
     const d = await api(`api/v1/history?${q}`)
     if (seq !== app.histSeq || app.tab !== "history") return
     showErr("histErr", null)
-    renderHistory(d.items || [], d.totals || [], want)
+    renderHistory(d.items || [], d.totals || [], user, want)
   } catch (e) {
     if (seq === app.histSeq) showErr("histErr", e)
   }
+}
+
+function liveJobs() {
+  const { claims = [], bookings = [] } = app.state || {}
+  return [
+    ...bookings.filter(b => b.state === "running").map(b => ({ job_id: b.id, user: b.user, kind: "booking", request_mib: b.shards * 1024, start: b.start, end: b.end, protected: b.protected })),
+    ...claims.map(c => ({ job_id: c.id, user: c.user, kind: "claim", request_mib: c.request_mib, start: c.first_seen, end: c.end })),
+  ]
+}
+
+function refreshHistory() {
+  const key = liveJobs().map(j => j.job_id).sort().join()
+  const first = app.liveKey === undefined
+  if (key === app.liveKey) return
+  app.liveKey = key
+  if (first) return
+  clearTimeout(app.timers.history)
+  app.timers.history = setTimeout(() => {
+    if (app.tab !== "history") return
+    app.histWant ??= { page: app.histPageNo }
+    loadHistory()
+  }, 1000)
 }
 
 function fillUserFilter() {
@@ -1000,15 +1032,21 @@ function fillUserFilter() {
   }
 }
 
-function renderHistory(items, totals, want) {
+function renderHistory(items, totals, user, want) {
   for (const it of items) app.knownUsers.add(it.user)
   fillUserFilter()
   app.histItems = new Map(items.map(it => [String(it.job_id), it]))
-  app.histList = items
+  const active = liveJobs().filter(j => !user || j.user === user)
+    .map(j => ({ ...j, ...app.histItems.get(String(j.job_id)), state: "running" })).sort(byEnd)
+  const activeIds = new Set(active.map(it => String(it.job_id)))
+  for (const it of active) app.histItems.set(String(it.job_id), it)
+  app.histList = items.filter(it => !activeIds.has(String(it.job_id)))
   const focus = want?.focus
-  const at = focus ? items.findIndex(it => String(it.job_id) === String(focus.id)) : -1
-  if (at >= 0) app.histOpen.add(String(focus.id))
+  const found = focus && app.histItems.has(String(focus.id))
+  const at = found ? app.histList.findIndex(it => String(it.job_id) === String(focus.id)) : -1
+  if (found) app.histOpen.add(String(focus.id))
   app.histPageNo = at >= 0 ? Math.floor(at / HIST_PAGE) : want?.page ?? 0
+  renderHistoryRows("histActive", active, "No claims or bookings are active")
   renderHistoryPage()
   const tcols = [{ label: "User" }, { label: "Claims", num: 1 }, { label: "Booked GB h", num: 1 }, { label: "Idle GB h", num: 1 }, { label: "Idle GB %", num: 1 },
     { label: "Unreserved GB h", num: 1 }, { label: "Waste", num: 1, title: WASTE_TIP }]
@@ -1017,11 +1055,26 @@ function renderHistory(items, totals, want) {
   $("histTotals").innerHTML = table(tcols, trows, "No usage in this period")
   if (want?.scroll != null) window.scrollTo(0, want.scroll)
   replaceNav()
-  if (focus && at < 0) showDetails(focus)
-  if (at < 0) return
-  const tr = $("histTable").querySelector(`tr[data-job="${CSS.escape(String(focus.id))}"]`)
+  if (focus && !found) showDetails(focus)
+  if (!found) return
+  const tr = $("tab-history").querySelector(`tr[data-job="${CSS.escape(String(focus.id))}"]`)
   tr.scrollIntoView({ block: "center" })
   tr.focus({ preventScroll: true })
+}
+
+function renderHistoryRows(id, items, empty) {
+  const cols = [{ label: "" }, { label: "ID", num: 1 }, { label: "User" }, { label: "Kind" }, { label: "Request", num: 1 }, { label: "Avg grant", num: 1 },
+    { label: "Usage", num: 1 }, { label: "Idle", num: 1 }, { label: "SM idle", num: 1 }, { label: "Start" }, { label: "End" }, { label: "State" }]
+  const rows = items.map(it => `<tr class="expandable ${it.user === app.me ? "me" : ""}" data-job="${esc(it.job_id)}" tabindex="0" aria-expanded="false">` +
+    `<td><span class="caret">+</span></td><td class="num">${esc(it.job_id)}</td><td>${dot(it.user)}</td><td>${esc(it.kind)}</td>` +
+    `<td class="num">${gb(it.request_mib)}</td><td class="num">${gb(it.grant_avg_mib)}</td><td class="num">${pct(it.usage_pct)}</td>` +
+    `<td class="num">${pct(it.idle_pct)}</td><td class="num">${pct(it.sm_idle_pct)}</td>` +
+    `<td>${fmtTime(it.start)}</td><td>${fmtTime(it.end)}</td>` +
+    `<td>${stateTags(it)}</td></tr>`)
+  $(id).innerHTML = table(cols, rows, empty)
+  for (const tr of $(id).querySelectorAll("tr.expandable")) {
+    if (app.histOpen.has(tr.dataset.job)) toggleHistoryRow(tr)
+  }
 }
 
 function renderHistoryPage() {
@@ -1030,22 +1083,11 @@ function renderHistoryPage() {
   app.histPageNo = Math.min(Math.max(0, app.histPageNo), pages - 1)
   const first = app.histPageNo * HIST_PAGE
   const shown = items.slice(first, first + HIST_PAGE)
-  const cols = [{ label: "" }, { label: "ID", num: 1 }, { label: "User" }, { label: "Kind" }, { label: "Request", num: 1 }, { label: "Avg grant", num: 1 },
-    { label: "Usage", num: 1 }, { label: "Idle", num: 1 }, { label: "SM idle", num: 1 }, { label: "Start" }, { label: "End" }, { label: "State" }]
-  const rows = shown.map(it => `<tr class="expandable ${it.user === app.me ? "me" : ""}" data-job="${esc(it.job_id)}" tabindex="0" aria-expanded="false">` +
-    `<td><span class="caret">+</span></td><td class="num">${esc(it.job_id)}</td><td>${dot(it.user)}</td><td>${esc(it.kind)}</td>` +
-    `<td class="num">${gb(it.request_mib)}</td><td class="num">${gb(it.grant_avg_mib)}</td><td class="num">${pct(it.usage_pct)}</td>` +
-    `<td class="num">${pct(it.idle_pct)}</td><td class="num">${pct(it.sm_idle_pct)}</td>` +
-    `<td>${fmtTime(it.start)}</td><td>${fmtTime(it.end)}</td>` +
-    `<td>${stateTags(it)}</td></tr>`)
-  $("histTable").innerHTML = table(cols, rows, "No claims or bookings in this period")
+  renderHistoryRows("histTable", shown, "No past or upcoming claims or bookings in this period")
   $("histPager").hidden = pages < 2
   $("histPage").textContent = `${first + 1} to ${first + shown.length} of ${items.length}, page ${app.histPageNo + 1} of ${pages}`
   $("histPrev").disabled = app.histPageNo === 0
   $("histNext").disabled = app.histPageNo >= pages - 1
-  for (const tr of $("histTable").querySelectorAll("tr.expandable")) {
-    if (app.histOpen.has(tr.dataset.job)) toggleHistoryRow(tr)
-  }
 }
 
 function stepHistoryPage(delta) {
@@ -1864,7 +1906,7 @@ function wire() {
   })
   $("histPrev").addEventListener("click", () => stepHistoryPage(-1))
   $("histNext").addEventListener("click", () => stepHistoryPage(1))
-  for (const [id, toggle] of [["histTable", toggleHistoryRow], ["jobs", toggleJobRow]]) {
+  for (const [id, toggle] of [["histActive", toggleHistoryRow], ["histTable", toggleHistoryRow], ["jobs", toggleJobRow]]) {
     $(id).addEventListener("click", ev => {
       const tr = ev.target.closest("tr.expandable")
       if (!tr) return
