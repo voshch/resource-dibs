@@ -56,3 +56,86 @@ every `push_s` seconds:
 
 The body is JSON with the memory in use, the current and coming claims and bookings,
 and disk usage. The content of `token_file` is sent as a bearer token.
+
+## RAM and CPU state
+
+The Now tab shows RAM and CPU beside the cards when a daemon writes the file
+`ram_state` of `dashboard.json`. Write it under another name in the same directory
+and rename it into place, at least every 30 s. `GET /api/v1/state` carries its `ram`
+and `cpu` blocks. A block with mode `off` is left out, and so are both once the file
+is older than 30 s or a required field is missing. `cpu` is optional and shows only
+beside `ram`.
+
+    {"ts": 1791200000.0, "ram": {...}, "cpu": {...}}
+
+Times are Unix seconds, `_mib` is MiB, `_milli` is thousandths of a core. Every field
+is required unless marked optional.
+
+`ram`:
+
+| Field | Meaning |
+|---|---|
+| `mode` | `off`, `log` or `enforce`. The page calls `log` a trial |
+| `total_mib` | RAM of the box |
+| `cap_mib` | Most that all users together can hold now |
+| `margin_mib` | Part of the cap kept free. The pool is `cap_mib - margin_mib` |
+| `share_mib` | RAM each user keeps without a claim. A claim protects RAM and does not add to the share: a user may hold the larger of `share_mib` and their claims |
+| `held_mib` | Sum of what users hold |
+| `unused_mib` | Sum of what active claims have set aside and not filled |
+| `free_mib` | Pool minus held and unused, at least 0 |
+| `loans_mib` | Sum of the excess use of all users, `loan_mib` |
+| `claimable_mib` | Pool minus held and unused, plus the excess use that can be stopped, at least 0 |
+| `users` | Object of login to `held_mib`, `used_mib` (filled part of the claims, the smaller of held and claims), `claims_mib` (sum of claims that are not waiting), `loan_mib` (excess use: held minus files minus the larger of share and claims, at least 0) and optional `files_mib` (held by files in RAM) |
+| `claims` | List of claims, see below |
+| `stops` | Optional list of the work stopped in the last 24 h, newest first |
+
+`cpu`:
+
+| Field | Meaning |
+|---|---|
+| `mode` | As for `ram` |
+| `total_milli`, `system_milli`, `used_milli` | Cores of the box, busy outside of users, busy in total with the system |
+| `pool_milli` | Optional. Cores users can run on, the rest of `total_milli` is kept for the system. Without it, all of `total_milli` |
+| `share_milli` | Optional. Cores a user may use without a claim. With one it is the larger of the two, as for RAM |
+| `users` | Object of login to `used_milli`, and with `share_milli` also `claims_milli` and `loan_milli` (excess use: used minus the larger of share and claims, at least 0) |
+| `claims` | Optional list of claims, see below |
+
+Without `share_milli` the page shows how much CPU is used and by whom, with no limit and
+no excess. Without `claims` there is no CPU column in the table of claims.
+
+An entry of `claims`. One job that claims several resources has the same `id` in each
+block and in the watchdog's state, and the page shows it as one row:
+
+| Field | Meaning |
+|---|---|
+| `id`, `user` | Slurm job id and login |
+| `state` | `waiting`, `active`, `short` (active, but its RAM is not all there) or `trial` (mode `log`) |
+| `size_mib` or `size_milli` | Size, by block |
+| `used_mib` | `ram` only: how much of it is filled |
+| `gpu_mib` | GPU memory of the same claim, null without |
+| `short_mib` | `ram` only: what is missing while `waiting` or `short`, else 0 |
+| `start`, `end` | Start, or submission while waiting, and end |
+| `wait_until` | `ram` only: when a waiting claim gives up, else null |
+
+An entry of `stops`:
+
+| Field | Meaning |
+|---|---|
+| `ts` | When |
+| `user`, `program`, `size_mib` | Owner, name and size of what was stopped |
+| `claim`, `claimant`, `claim_mib` | Id, owner and size of the claim that needed the RAM |
+| `held_mib`, `loan_mib` | What the owner held before, and the excess part of it |
+| `result` | `stopped`, `failed` (did not exit) or `planned` (mode `log`) |
+
+On the page, claims and bookings are *reserved*, the rest of what people hold is
+*unreserved*, and `free_mib` is *free*: what users can still take, without the margin.
+For CPU, free is what users leave of `pool_milli`, less when `system_milli` is larger
+than the part kept for the system. The page counts files as use, so its excess is
+`held_mib` minus the larger of share and claims.
+
+*Headroom* can be used but not claimed or booked: `margin_mib` of RAM, on a card what lies above the pool.
+*System* is out of reach for users: `total_mib` minus `cap_mib` of RAM, `total_milli` minus `pool_milli` of CPU.
+
+Admins get the blocks as written. Everyone else gets all totals and all claims, but
+of `users` and `stops` only their own entries, and `used_mib` only on their own
+claims.

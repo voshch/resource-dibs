@@ -15,9 +15,12 @@ import ipaddress
 import json
 import os
 import pwd
+import re
 import shlex
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -1352,7 +1355,7 @@ def test_http_as_a_plain_user():
         assert request(s.tcp(), "GET", "/api/v1/me") == (200, YOU)
         status, state = request(s.unix(), "GET", "/api/v1/state")
         assert status == 200 and state.pop("disk")["total_gb"] > 0
-        assert state == dict(s.state, me=YOU, maintenance=[])
+        assert state == dict(s.state, me=YOU, maintenance=[], colors=s.app.colors())
         assert request(s.unix(), "GET", "/api/v1/bookings?from=0&to=1") == (200, {"items": []})
         status, page = request(s.tcp(), "GET", "/")
         assert status == 200 and page.startswith(b"<!doctype html>")
@@ -1451,6 +1454,147 @@ def test_state_carries_the_configured_dashboard_url():
         assert status == 200 and state["dashboard_url"] == "https://box1.example.org/reservations/"
 
     with_server(check, dashboard_url="https://box1.example.org/reservations/")
+
+
+def ram_state(ts, mode="enforce"):
+    claim = {"state": "active", "short_mib": 0, "start": ts - H, "end": ts + H, "wait_until": None}
+    return {
+        "ts": ts,
+        "ram": {
+            "mode": mode,
+            "held_mib": 60000,
+            "users": {ME: {"held_mib": 20000, "loan_mib": 1000}, "bob": {"held_mib": 40000, "loan_mib": 29760}},
+            "claims": [
+                dict(claim, id=1, user=ME, size_mib=8192, used_mib=8000, gpu_mib=None),
+                dict(claim, id=2, user="bob", size_mib=4096, used_mib=1234, gpu_mib=20480),
+            ],
+            "stops": [
+                {"ts": ts, "user": "bob", "program": "train.py", "claim": 1, "claimant": ME},
+                {"ts": ts, "user": ME, "program": "jupyter-lab", "claim": 2, "claimant": "bob"},
+            ],
+        },
+        "cpu": {
+            "mode": mode,
+            "pool_milli": 31000,
+            "used_milli": 9000,
+            "users": {ME: {"used_milli": 2000}, "bob": {"used_milli": 7000}},
+            "claims": [{"id": 2, "user": "bob", "state": "active", "size_milli": 4000, "start": ts - H, "end": ts + H}],
+        },
+    }
+
+
+def state_with_ram(doc, **overrides):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "ram.json"
+        if doc is not None:
+            path.write_text(json.dumps(doc))
+        got = []
+        with_server(
+            lambda s: got.append((s.state, request(s.unix(), "GET", "/api/v1/state"))), ram_state=str(path), **overrides
+        )
+        written, (status, state) = got[0]
+        assert status == 200
+        return written, state
+
+
+def test_state_without_usable_ram_state_is_the_watchdog_state_alone():
+    now = time.time()
+    broken = ram_state(now)
+    del broken["ram"]["users"]
+    for doc in (None, ram_state(now - 31), ram_state(now, "off"), broken, [], {"ts": None}, {"ts": now}):
+        written, state = state_with_ram(doc)
+        state.pop("disk")
+        state.pop("colors")
+        assert state == dict(written, me=YOU, maintenance=[]), doc
+
+
+def person_colors(count, dark):
+    page = (Path(gd.__file__).parent.parent / "web" / "index.html").read_text()
+    start = page.index("function personColor(")
+    code = page[start : page.index("\n}\n", start) + 3]
+    code += f"console.log(JSON.stringify(Array.from({{ length: {count} }}, (_, i) => personColor(i + 1, {json.dumps(dark)}))))"
+    return json.loads(subprocess.run(["node", "-e", code], capture_output=True, text=True, check=True).stdout)
+
+
+def test_people_never_share_or_change_a_color():
+    if shutil.which("node") is None:
+        return
+    for dark in (False, True):
+        colors = person_colors(81, dark)
+        assert len(set(colors)) == 81 and all(re.fullmatch("#[0-9a-f]{6}", c) for c in colors)
+        for count in (3, 9, 27):
+            assert person_colors(count, dark) == colors[:count]
+
+
+def test_people_have_the_agreed_colors():
+    if shutil.which("node") is None:
+        return
+    light, dark = person_colors(30, False), person_colors(30, True)
+    assert [light[n - 1] for n in (1, 2, 3, 10, 20, 30)] == [
+        "#2f72cc",
+        "#dc606b",
+        "#6eb54e",
+        "#03639a",
+        "#ff8572",
+        "#6ca636",
+    ]
+    assert [dark[n - 1] for n in (1, 2, 3, 10, 20, 30)] == [
+        "#4386e2",
+        "#f2747e",
+        "#82ca63",
+        "#0377b7",
+        "#ffa99a",
+        "#80ba4c",
+    ]
+
+
+def test_color_numbers_follow_the_age_of_the_account():
+    uids = {"new": 1003, "old": 1001, "mid": 1002, "gone": None}
+    app = gd.App({"proxy_users": []})
+    app.box_users = lambda: sorted(uids)
+    real, gd.user_uid = gd.user_uid, uids.get
+    try:
+        assert app.colors() == {"old": 1, "mid": 2, "new": 3, "gone": 4}
+    finally:
+        gd.user_uid = real
+
+
+def test_an_admin_gets_the_ram_state_as_written():
+    for mode in ("log", "enforce"):
+        doc = ram_state(time.time(), mode)
+        _, state = state_with_ram(doc, admin_users=[ME])
+        assert state["ram"] == doc["ram"] and state["cpu"] == doc["cpu"]
+
+
+def test_ram_shows_without_a_cpu_block():
+    doc = ram_state(time.time())
+    del doc["cpu"]
+    _, state = state_with_ram(doc)
+    assert "ram" in state and "cpu" not in state
+
+
+def test_cpu_use_shows_without_share_and_claims():
+    doc = ram_state(time.time())
+    del doc["cpu"]["claims"]
+    _, state = state_with_ram(doc, admin_users=[ME])
+    assert state["cpu"] == doc["cpu"]
+    _, state = state_with_ram(doc)
+    assert state["ram"]["held_mib"] == 60000 and "claims" not in state["cpu"] and state["cpu"]["pool_milli"] == 31000
+    assert state["cpu"]["users"] == {ME: doc["cpu"]["users"][ME]}
+
+
+def test_a_plain_user_gets_totals_and_claims_but_no_use_of_others():
+    doc = ram_state(time.time())
+    _, state = state_with_ram(doc)
+    ram, cpu = state["ram"], state["cpu"]
+    assert ram["held_mib"] == 60000 and cpu["used_milli"] == 9000
+    assert ram["users"] == {ME: doc["ram"]["users"][ME]} and cpu["users"] == {ME: doc["cpu"]["users"][ME]}
+    assert [s["program"] for s in ram["stops"]] == ["jupyter-lab"]
+    mine, bobs = ram["claims"]
+    assert mine == doc["ram"]["claims"][0]
+    assert bobs == {k: v for k, v in doc["ram"]["claims"][1].items() if k != "used_mib"}
+    assert cpu["claims"] == doc["cpu"]["claims"]
+    assert not {"40000", "29760", "1234", "7000"} & set(re.findall(r"\d+", json.dumps([ram, cpu])))
 
 
 def test_forwarded_ip_is_the_last_entry_of_the_header():

@@ -81,6 +81,7 @@ keys, minutes in `_min`, hours in `_h` and MiB in `_mib`.
 | Key | Default | Meaning |
 |---|---|---|
 | `state` | `"/run/dibs-watchdog/state.json"` | Live state the watchdog writes. Must equal `--state` of the watchdog. The API answers 503 until it exists |
+| `ram_state` | `"/run/gpu-ram/state.json"` | Live RAM and CPU state, see [RAM and CPU state](hooks.md#ram-and-cpu-state). Without it, or once it is 30 s old, the page and the API show the cards only |
 | `guarantees` | `"/var/lib/dibs/guarantees.json"` | File of protected booking ids and booking limits for the watchdog. Must equal `--guarantees`. `""` stops writing it |
 | `claim_caps` | `"/var/lib/dibs/claim-caps"` | File of `uid minutes` lines for the submit plugin. Must equal `claim_caps` in `submit.conf`. `""` stops writing it |
 | `maintenance` | `"/var/lib/dibs/maintenance"` | File of `id start end reason` lines for the submit plugin and `dibs-maint`. Must equal `maintenance` in `submit.conf`, `DIBS_MAINT_WINDOWS` and the path of `dibs-maint-tick.path`. `""` stops writing it |

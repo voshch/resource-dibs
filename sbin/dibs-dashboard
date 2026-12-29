@@ -43,6 +43,7 @@ DEFAULTS = {
     "listen": "127.0.0.1",
     "socket": "/run/dibs/api.sock",
     "state": "/run/dibs-watchdog/state.json",
+    "ram_state": "/run/gpu-ram/state.json",
     "cards": [{"device": "/dev/nvidia0", "pool_mib": 90112}],
     "claim_max_s": 10800,
     "booking_max_s": 604800,
@@ -80,6 +81,19 @@ DEFAULTS = {
     "max_per_peer": 8,
 }
 
+RAM_STATE_STALE_S = 30
+RAM_CLAIM_PUBLIC = (
+    "id",
+    "user",
+    "state",
+    "size_mib",
+    "size_milli",
+    "gpu_mib",
+    "short_mib",
+    "start",
+    "end",
+    "wait_until",
+)
 MIB_PER_GB = 1024
 SUBMIT_TIMEOUT_S = 30
 SBATCH = "/usr/bin/sbatch"
@@ -1104,6 +1118,7 @@ class App:
         self.whois_cache = {}
         self.logins_cache = (0, {})
         self.own_cache = (0.0, set())
+        self.colors_cache = (0.0, {})
         self.host = socket.gethostname().split(".")[0]
         self.pushed = 0.0
         self.waste = {}
@@ -1333,6 +1348,15 @@ class App:
             names.update(g.gr_mem)
         names.update(p.pw_name for p in pwd.getpwall() if p.pw_gid in gids)
         return sorted(names)
+
+    def colors(self):
+        """The color number of every box user, from 1 for the oldest account, cached ten minutes."""
+        now = time.time()
+        if self.colors_cache[0] <= now:
+            uids = {name: user_uid(name) for name in self.box_users()}
+            names = sorted(uids, key=lambda n: (uids[n] is None, uids[n] or 0, n))
+            self.colors_cache = (now + 600, {name: i for i, name in enumerate(names, 1)})
+        return self.colors_cache[1]
 
     def mail_users(self, first_line, body):
         for user in self.box_users():
@@ -1918,6 +1942,34 @@ def get_me(app, ident, query, body):
     return 200, me_doc(app, ident)
 
 
+def ram_blocks(doc, ident, now):
+    """The ram and cpu blocks of the dibs-ram state, use by name only for admins, empty when stale or off."""
+    if doc is None:
+        return {}
+    try:
+        if now - doc["ts"] > RAM_STATE_STALE_S:
+            return {}
+        blocks = {k: doc[k] for k in ("ram", "cpu") if doc.get(k) and doc[k]["mode"] != "off"}
+        if ident["admin"]:
+            return blocks
+        return {k: public_block(b, ident["user"]) for k, b in blocks.items()}
+    except (AttributeError, KeyError, TypeError) as e:
+        log.warning("the RAM state is malformed, left out: %s: %s", type(e).__name__, e)
+        return {}
+
+
+def public_block(block, user):
+    """block with the use and the stopped work of user only, and what everyone may see of the claims."""
+    out = dict(block, users={n: u for n, u in block["users"].items() if n == user})
+    if "claims" in block:
+        out["claims"] = [
+            c if c["user"] == user else {k: c[k] for k in RAM_CLAIM_PUBLIC if k in c} for c in block["claims"]
+        ]
+    if "stops" in block:
+        out["stops"] = [s for s in block["stops"] if s["user"] == user]
+    return out
+
+
 def get_state(app, ident, query, body):
     data = app.state()
     if "ts" not in data:
@@ -1925,6 +1977,8 @@ def get_state(app, ident, query, body):
     data["me"] = me_doc(app, ident)
     data["maintenance"] = app.maintenance_docs(time.time())
     data["disk"] = disk_usage(app.cfg["disks"])
+    data["colors"] = app.colors()
+    data.update(ram_blocks(load_json(app.cfg["ram_state"], None), ident, time.time()))
     if app.cfg["dashboard_url"]:
         data["dashboard_url"] = app.cfg["dashboard_url"]
     return 200, data
