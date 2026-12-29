@@ -1508,6 +1508,27 @@ def test_state_without_usable_ram_state_is_the_watchdog_state_alone():
         assert state == dict(written, me=YOU, maintenance=[]), doc
 
 
+def test_live_numbers_keep_one_decimal_and_fixed_sizes_stay_whole():
+    if shutil.which("node") is None:
+        return
+    page = (Path(gd.__file__).parent.parent / "web" / "index.html").read_text()
+    names = ("size", "sizeNow", "some", "coresText", "coresNow")
+    code = "\n".join(next(x for x in page.splitlines() if x.startswith(f"const {n} = ")) for n in names)
+    code += """
+    console.log(JSON.stringify([
+      [22528, 10137, 1024, 0].map(sizeNow), [8000, 12700].map(coresNow), [22528, 90112, 97887].map(size),
+      [1000, 31000].map(coresText), [0, 40, 60].map(v => some(v, sizeNow)),
+    ]))"""
+    done = subprocess.run(["node", "-e", code], capture_output=True, text=True, check=True)
+    assert json.loads(done.stdout) == [
+        ["22.0 GB", "9.9 GB", "1.0 GB", "0.0 GB"],
+        ["8.0 cores", "12.7 cores"],
+        ["22 GB", "88 GB", "96 GB"],
+        ["1 core", "31 cores"],
+        ["-", "-", "0.1 GB"],
+    ]
+
+
 def person_colors(count, dark):
     page = (Path(gd.__file__).parent.parent / "web" / "index.html").read_text()
     start = page.index("function personColor(")
