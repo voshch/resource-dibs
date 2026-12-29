@@ -25,6 +25,9 @@
   --warning: #b97a00;
   --good: #006300;
   --system: #898781;
+  --others: #c3c1ba;
+  --headroom: #a19f98;
+  --machine: #5f5d58;
   --st-up: #0ca30c;
   --st-warn: #fab219;
   --st-down: #d03b3b;
@@ -56,6 +59,9 @@
     --warning: #fab219;
     --good: #0ca30c;
     --system: #77756f;
+    --others: #b5b3ab;
+    --headroom: #858379;
+    --machine: #5b5953;
     --u0: #3987e5;
     --u1: #d95926;
     --u2: #199e70;
@@ -84,6 +90,9 @@
   --warning: #fab219;
   --good: #0ca30c;
   --system: #77756f;
+  --others: #b5b3ab;
+  --headroom: #858379;
+  --machine: #5b5953;
   --u0: #3987e5;
   --u1: #d95926;
   --u2: #199e70;
@@ -140,29 +149,65 @@ h2 small, .note { color: var(--muted); font-weight: 400; font-size: 12px; }
 .tile .s { color: var(--muted); font-size: 12px; }
 .tile.mine { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
 .tile.alert .v { color: var(--critical); }
-.barwrap { position: relative; padding: 18px 0 30px; }
+.tiles.wide { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.tile .k .alert { float: right; margin-left: 12px; }
+.shared .tile .k { line-height: 18px; }
+.tile .k .alert.red { color: var(--critical); font-weight: 600; }
+.tile .v small { font-size: 12px; font-weight: 400; color: var(--ink-2); }
+.own { display: grid; grid-template-columns: auto minmax(0, 1fr) 66px 58px; align-items: center; gap: 0 12px; margin-top: 6px; color: var(--ink-2); font-size: 12px; }
+.own b { display: block; color: var(--ink); font-size: 15px; font-weight: 600; white-space: nowrap; }
+.note.excess, .own .excess b { color: var(--warning); }
+.note.excess.calm { color: var(--ink-2); }
+.note.excess.doomed, .own .doomed b, .fresh { color: var(--critical); font-weight: 600; }
+.level { position: relative; height: 12px; background: var(--surface-2); }
+.level i { position: absolute; top: 0; bottom: 0; }
+.level .in { background: var(--st-up); }
+.level .over { background: var(--st-warn); }
+.level .red { background: var(--critical); }
+.level .over + .red { border-left: 1px solid var(--surface); }
+.level .end { top: -4px; bottom: -4px; width: 2px; background: var(--ink); box-shadow: 0 0 0 1px var(--surface); z-index: 2; }
+button.info { position: relative; -webkit-tap-highlight-color: transparent; width: 16px; height: 16px; margin-left: 6px; padding: 0; border-radius: 50%; border-color: var(--muted); color: var(--ink-2); font: italic 600 11px/14px Georgia, serif; vertical-align: 1px; }
+button.info::after { content: ""; position: absolute; inset: -6px; }
+.level i:not(.end) { cursor: pointer; transition: transform 0.1s, box-shadow 0.1s; }
+.level i:not(.end):hover { transform: translateY(-3px); box-shadow: 0 3px 6px rgba(0, 0, 0, 0.35); z-index: 1; }
+.float.tip {
+  position: absolute; pointer-events: none; background: var(--surface); border: 1px solid var(--border); max-width: calc(100vw - 32px);
+  border-radius: 6px; padding: 6px 8px; font-size: 12px; box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12); display: none; z-index: 6;
+}
+.float.tip dl { margin: 0; gap: 2px 16px; }
+.float.tip dd { text-align: right; font-weight: 600; }
+.float.tip p { margin: 6px 0 0; }
+.pair { display: flex; gap: 14px; align-items: stretch; }
+.pair .card { flex: 1 1 0; }
+.barwrap { position: relative; padding: 8px 0; touch-action: pan-y; }
 .cardhead { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-top: 6px; }
+.cardhead > b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cardhead .note { flex: none; }
 .cardhead b { font-size: 13px; font-weight: 600; }
 .cardhead b span { color: var(--ink-2); font-weight: 400; }
 .barwrap + .cardhead { padding-top: 10px; border-top: 1px solid var(--grid); }
 .bar { display: flex; height: 30px; border-radius: 4px; overflow: hidden; background: var(--surface-2); }
-.seg { height: 100%; border-right: 2px solid var(--surface); min-width: 0; }
-.seg.booking { background: var(--c); }
-.seg.claim { background: repeating-linear-gradient(135deg, var(--c) 0 3px, color-mix(in srgb, var(--c) 35%, var(--surface)) 3px 6px); }
-.seg.unreserved { background: color-mix(in srgb, var(--c) 38%, var(--surface)); }
-.seg.system { background: var(--system); }
-.seg.free { background: transparent; border-right: 0; flex: 1 1 auto; }
-.mark { position: absolute; top: 12px; height: 42px; width: 2px; background: var(--ink); }
-.mark span { position: absolute; top: -16px; right: 4px; font-size: 11px; color: var(--ink-2); white-space: nowrap; }
-.headroom { position: absolute; top: 54px; height: 6px; right: 0; background: repeating-linear-gradient(135deg, var(--muted) 0 2px, transparent 2px 5px); border-radius: 2px; }
-.headroom span { position: absolute; top: 8px; right: 0; font-size: 11px; color: var(--ink-2); white-space: nowrap; }
-.scale { position: absolute; top: 52px; left: 0; font-size: 11px; color: var(--muted); }
+.seg { height: 100%; border-right: 2px solid var(--surface); min-width: 4px; }
+.split { flex: 0 0 4px; background: var(--surface); }
+.seg.booking, .seg.claim { background: var(--c); }
+.seg.unreserved { background: repeating-linear-gradient(135deg, var(--c) 0 3px, color-mix(in srgb, var(--c) 35%, var(--surface)) 3px 6px); }
+.seg.system { background: var(--machine); }
+.seg.others { background: var(--others); }
+.seg.others.loose { background: repeating-linear-gradient(135deg, var(--others) 0 3px, color-mix(in srgb, var(--others) 35%, var(--surface)) 3px 6px); }
+.seg.headroom { background: var(--headroom); }
+.bar > :last-child { border-right: 0; }
+.seg.free { background: transparent; border-right: 0; flex: 1 1 auto; min-width: 0; }
+.mark { position: absolute; top: 3px; height: 40px; width: 2px; background: var(--ink); }
+.barwrap [data-tip] { cursor: pointer; outline: none; }
+.seg.lit, .seg[data-tip]:focus-visible { box-shadow: inset 0 0 0 2px var(--ink); }
+.mark.lit, .mark[data-tip]:focus-visible { box-shadow: 0 0 0 1px var(--ink); }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--ink-2); margin-top: 4px; }
 .legend i { display: inline-block; width: 14px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
 .legend i.booking { background: var(--c, var(--ink-2)); }
 .legend i.claim { background: repeating-linear-gradient(135deg, var(--c, var(--ink-2)) 0 3px, transparent 3px 6px); border: 1px solid var(--c, var(--ink-2)); }
 .legend i.unreserved { background: color-mix(in srgb, var(--c, var(--ink-2)) 38%, var(--surface)); }
 .legend i.system { background: var(--system); }
+.legend i.others { background: var(--others); }
 .legend i.free { background: var(--surface-2); border: 1px solid var(--border); }
 .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: var(--c); margin-right: 6px; vertical-align: 0; }
 .scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
@@ -185,6 +230,8 @@ tr.detail > td { background: var(--surface); white-space: normal; padding: 10px 
 .state.pending, .state.waiting { border-style: dashed; }
 .state.running, .state.active { background: var(--surface-2); }
 .state.denied, .state.auto_cancel, .state.cancelled { color: var(--muted); }
+.state.short { color: var(--warning); border-color: color-mix(in srgb, var(--warning) 45%, transparent); }
+.shared .state.short { color: inherit; border-color: var(--border); }
 .state.protected { color: var(--good); border-color: color-mix(in srgb, var(--good) 45%, transparent); }
 .maint { background: color-mix(in srgb, var(--warning) 14%, var(--surface)); border: 1px solid color-mix(in srgb, var(--warning) 45%, transparent); border-radius: 6px; padding: 6px 10px; margin: 0 0 10px; }
 .maint:empty { display: none; }
@@ -289,6 +336,35 @@ dd { margin: 0; overflow-wrap: anywhere; }
   .uprow { grid-template-columns: minmax(0, 1fr); }
   #pending .review { margin-top: 6px; }
   .meta { margin-left: 0; }
+  .tiles.wide { grid-template-columns: minmax(0, 1fr); }
+  .tiles.wide .tile { padding: 6px 12px; }
+  .tiles.wide .tile .k { min-height: 20px; }
+  .own { margin-top: 2px; }
+  button.info { width: 20px; height: 20px; font-size: 13px; line-height: 18px; }
+  button.info::after { inset: -12px; }
+  .pair { flex-direction: column; gap: 0; }
+  .fit th, .fit td { padding: 5px 4px; }
+  .fit td { white-space: normal; }
+  .fit td.num, .fit td:first-child { white-space: nowrap; }
+  #stops th, #stops td { padding: 5px 3px; }
+  .fit .program { min-width: 78px; }
+  .fit .wide-only { display: none; }
+  .fit .excess { display: block; white-space: nowrap; }
+  .lines thead { display: none; }
+  .lines table, .lines tbody { display: block; }
+  .lines tr { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; padding: 5px 4px; border-bottom: 1px solid var(--grid); }
+  .lines tr::after { content: ""; flex-basis: 100%; order: 2; }
+  .lines tr.me { background: var(--mine); box-shadow: inset 3px 0 0 var(--accent); }
+  .lines tr.me td { background: none; box-shadow: none; }
+  .lines td { display: block; border: 0; padding: 0; order: 3; }
+  .lines tr.detail > td { flex: 1 1 100%; padding: 6px 0; }
+  .lines td:nth-child(1), .lines td:nth-child(2), .lines td:nth-child(3), .lines td.from, .lines td.to { order: 1; }
+  .lines td.from, .lines td.what { margin-left: auto; }
+  .lines td:first-child { width: 12px; }
+  .lines td.to { margin-left: -4px; }
+  .lines td.from::after { content: " to"; }
+  .lines td[data-label]::before { content: attr(data-label) " "; color: var(--ink-2); font-size: 12px; }
+  .lines td.none { display: none; }
   .tile .v { font-size: 17px; }
   .fc .fc-toolbar-title { font-size: 14px; }
   .fc .fc-toolbar.fc-header-toolbar { flex-direction: column; align-items: stretch; }
@@ -326,20 +402,26 @@ dd { margin: 0; overflow-wrap: anywhere; }
     <p class="err" id="nowErr"></p>
     <div class="tiles" id="tiles"></div>
     <div class="card">
-      <h2>Card memory <small id="barNote"></small></h2>
+      <h2><span id="barTitle">Card memory</span> <small id="barNote"></small></h2>
       <div id="bars"></div>
       <div class="legend" id="legend"></div>
     </div>
     <div class="card">
-      <h2>Users <small>allowance is bookings and claim grants plus a fair share of the unreserved pool, smaller the more a user books, unreserved use above that share is red</small></h2>
+      <h2>Users <small id="usersNote"></small></h2>
       <div class="scroll" id="users"></div>
     </div>
-    <div class="card">
-      <h2>Pending kills</h2>
-      <div class="scroll" id="kills"></div>
+    <div class="pair">
+      <div class="card" id="killsCard">
+        <h2>Pending kills</h2>
+        <div class="scroll" id="kills"></div>
+      </div>
+      <div class="card" id="stopsCard" hidden>
+        <h2><span id="stopsTitle"></span> <small id="stopsNote"></small></h2>
+        <div class="scroll" id="stops"></div>
+      </div>
     </div>
     <div class="card">
-      <h2>Claims and bookings on the card</h2>
+      <h2 id="jobsTitle">Claims and bookings on the card</h2>
       <div class="scroll" id="jobs"></div>
     </div>
   </section>
@@ -485,6 +567,7 @@ dd { margin: 0; overflow-wrap: anywhere; }
   </section>
 </main>
 
+<div class="float tip" id="tip"></div>
 <dialog id="details">
   <h2 id="detTitle"></h2>
   <dl id="detBody"></dl>
@@ -501,6 +584,12 @@ const SINCE = ["7d", "30d", "90d"]
 const RANGES = ["24h", "7d", "30d", "90d"]
 const ENDED = ["done", "cancelled", "denied", "auto_cancel"]
 const USAGE_TOP = 8
+const STOPS_SHOWN = 5
+const NOTCH_AT = 0.8
+const FAINT_MIB = 102
+const FAINT_MILLI = 50
+const FRESH_STOP_S = 300
+const USERS_NOTE = "allowance is bookings and claim grants plus a fair share of the unreserved pool, smaller the more a user books, unreserved use above that share is red"
 const UPTIME_EVERY_S = 300
 const STATE_NAME = { up: "up", degraded: "degraded", down: "down", unknown: "no data" }
 const TZ = Intl.DateTimeFormat().resolvedOptions().timeZone || "local time"
@@ -554,6 +643,9 @@ function showErr(id, err) {
 }
 
 const gb = mib => mib == null ? "-" : (mib / 1024).toFixed(mib >= 10240 ? 1 : 2).replace(/\.?0+$/, "") + " GB"
+const size = mib => mib == null ? "-" : `${(mib / 1024).toFixed(mib < 10189 ? 1 : 0).replace(/\.0$/, "")} GB`
+const some = (v, fmt) => /^0( |$)/.test(fmt(v || 0)) ? "-" : fmt(v)
+const coresText = m => m == null ? "-" : `${(m / 1000).toFixed(1).replace(/\.0$/, "")} ${m === 1000 ? "core" : "cores"}`
 const disk = g => g == null ? "-" : g >= 1024 ? (g / 1024).toFixed(1) + " TB" : Math.round(g) + " GB"
 const gbn = v => v == null ? "-" : Number(v).toFixed(1).replace(/\.0$/, "")
 const pct = v => v == null ? "-" : `${Math.round(v)} %`
@@ -603,13 +695,39 @@ function tick() {
   }
 }
 
-function userColor(name) {
-  let h = 2166136261
-  for (const ch of String(name)) {
-    h ^= ch.codePointAt(0)
-    h = Math.imul(h, 16777619) >>> 0
+function personColor(n, dark) {
+  let hue = 257, lift = 0, k = n - 1
+  while (k >= 3) {
+    let size = 3
+    while (size * 3 <= k) size *= 3
+    const side = k < 2 * size ? -1 : 1
+    hue += side * 120 / size
+    lift += size === 3 ? 0 : side * (size === 9 ? 0.085 : 0.045 * 27 / size)
+    k = (k - size) % size
   }
-  return `var(--u${h % 8})`
+  const h = (hue + 120 * k) * Math.PI / 180
+  const light = (dark ? 0.7 : 0.635) + 0.085 * Math.cos(h - 100 * Math.PI / 180) + lift
+  const rgb = chroma => {
+    const a = chroma * Math.cos(h), b = chroma * Math.sin(h)
+    const l = (light + 0.3963377774 * a + 0.2158037573 * b) ** 3, m = (light - 0.1055613458 * a - 0.0638541728 * b) ** 3, s = (light - 0.0894841775 * a - 1.291485548 * b) ** 3
+    return [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s, -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s, -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s]
+  }
+  let chroma = 0.155
+  while (chroma > 0 && rgb(chroma).some(v => v < -1e-4 || v > 1.0001)) chroma -= 0.002
+  return "#" + rgb(chroma).map(v => Math.min(1, Math.max(0, v))).map(v => Math.round(255 * (v <= 0.0031308 ? 12.92 * v : 1.055 * v ** (1 / 2.4) - 0.055)).toString(16).padStart(2, "0")).join("")
+}
+
+function userColor(name) {
+  let n = app.state?.colors?.[name]
+  if (n == null) {
+    let h = 2166136261
+    for (const ch of String(name)) {
+      h ^= ch.codePointAt(0)
+      h = Math.imul(h, 16777619) >>> 0
+    }
+    n = 28 + h % 54
+  }
+  return `light-dark(${personColor(n, false)}, ${personColor(n, true)})`
 }
 
 const dot = name => `<span class="dot" style="--c: ${userColor(name)}"></span>${esc(name)}`
@@ -705,7 +823,7 @@ async function loadState() {
     $("host").textContent = st.host || ""
     $("stale").hidden = !st.stale
     for (const c of st.cards || []) for (const u of Object.keys(c.users || {})) app.knownUsers.add(u)
-    renderNow(st)
+    keepFocus($("bars"), () => keepFocus($("tiles"), () => renderNow(st)))
     renderMaintenance(st.maintenance || [])
     refreshHistory()
     showErr("nowErr", null)
@@ -720,6 +838,17 @@ function renderNow(st) {
   const mineOn = c => (c.users || {})[app.me]
   const mine = cards.map(mineOn).filter(Boolean)
   const allowance = sum(cards.map(c => mineOn(c) ? mineOn(c).allowance_mib : c.fair_share_mib))
+  for (const [id, cls] of [["tiles", "wide"], ["users", "fit"], ["kills", "fit"], ["stops", "fit"], ["jobs", "lines"]]) $(id).classList.toggle(cls, !!st.ram)
+  $("tab-now").classList.toggle("shared", !!st.ram)
+  $("barTitle").textContent = !st.ram ? "Card memory" : st.cpu ? "Memory and CPU" : "Memory"
+  $("killsCard").hidden = !!st.ram && !st.pending_kills?.length
+  $("stopsCard").hidden = !st.ram?.stops?.length
+  $("usersNote").textContent = st.ram ? "" : USERS_NOTE
+  $("jobsTitle").textContent = st.ram ? "Claims and bookings" : "Claims and bookings on the card"
+  if (st.ram) {
+    renderShared(st, cards)
+    return
+  }
   const victims = new Set(cards.flatMap(c => Object.entries(c.users || {}).filter(([, u]) => u.victim).map(([name]) => name))).size
   $("tiles").innerHTML = [
     tile(cards.length > 1 ? "Cards used" : "Card used", gb(sum(cards.map(c => c.used_mib))), `of ${gb(sum(cards.map(c => c.total_mib)))}`),
@@ -735,46 +864,284 @@ function renderNow(st) {
   renderJobs(st.claims || [], st.bookings || [])
 }
 
+function gpuExcess(cards, name) {
+  return cards.reduce((a, c) => a + Math.max(0, (c.users?.[name]?.unreserved_mib || 0) - (c.users?.[name]?.fair_share_mib || 0)), 0)
+}
+
+const ramExcess = (ram, u) => u ? Math.max(0, u.held_mib - Math.max(u.claims_mib || 0, ram.share_mib)) : 0
+const cpuExcess = (cpu, u) => u && cpu.share_milli != null ? Math.max(0, u.used_milli - Math.max(u.claims_milli || 0, cpu.share_milli)) : 0
+
+function claimSizes(block, size) {
+  const by = new Map()
+  for (const c of block?.claims || []) if (c.state !== "waiting") by.set(c.user, (by.get(c.user) || 0) + c[size])
+  return by
+}
+
+function levelBar(d) {
+  const inside = d.own - d.excess, from = Math.max(d.limit, inside), gone = d.gone || 0
+  const scale = Math.max(d.limit / NOTCH_AT, from + d.excess + gone) || 1
+  const at = v => `${(v / scale * 100).toFixed(3)}%`
+  const part = (cls, left, v, label) => v > 0 ? `<i class="${cls}" style="left: ${at(left)}; width: ${at(v)}" data-tip="${label} ${esc(d.fmt(v))}"></i>` : ""
+  return `<div class="level">${part("in", 0, inside, "within limit")}${part(d.doomed ? "red" : "over", from, d.excess, "excess")}${part("red", from + d.excess, gone, "stopped")}` +
+    `<i class="end" style="left: calc(${at(d.limit)} - 1px)" data-tip="limit ${esc(d.fmt(d.limit))}"></i></div>`
+}
+
+function ownTile(name, d) {
+  const cell = (v, k, cls = "") => `<span class="${cls}"><b>${some(v, d.short || d.fmt)}</b>${k}</span>`
+  const alerts = (d.alerts || []).filter(([text]) => text).map(([text, cls]) => `<span class="alert ${cls}">${esc(text)}</span>`).join("")
+  return `<div class="tile"><div class="k">${esc(name)}<button type="button" class="info" aria-label="About ${esc(name)}" data-rows="${esc(JSON.stringify(d.rows))}" data-line="${esc(d.line)}">i</button>${alerts}</div>` +
+    `<div class="v">${d.fmt(d.used)} <small>of ${d.fmt(d.total)} used, ${Math.round(d.used / (d.total || 1) * 100)} %</small></div>` +
+    `<div class="own"><span>you</span>${levelBar(d)}${cell(d.own - d.excess, "within limit")}${cell(d.excess, "excess", d.doomed ? "doomed" : some(d.excess, d.fmt) !== "-" ? "excess" : "")}</div></div>`
+}
+
+function useTile(name, used, total, own) {
+  return `<div class="tile"><div class="k">${esc(name)}</div>` +
+    `<div class="v">${coresText(used)} <small>of ${coresText(total)} used, ${Math.round(used / (total || 1) * 100)} %</small></div>` +
+    `<div class="own"><span>you</span><span><b>${some(own, coresText)}</b>in use</span></div></div>`
+}
+
+function allowance(claimed, share, fmt) {
+  const limit = Math.max(claimed, share)
+  return { limit, rows: [["limit", fmt(limit)], ["your claims", fmt(claimed)], ["your share", fmt(share)]] }
+}
+
+function gpuKinds(mine) {
+  const has = key => mine.some(u => u[key] > 0)
+  return has("booking_mib") ? has("claim_mib") ? "claims and bookings" : "bookings" : "claims"
+}
+
+const minutesAgo = ts => `${Math.max(1, Math.round((Date.now() / 1000 - ts) / 60))}m ago`
+const freshStop = (ram, s) => ram.mode !== "log" && s.result === "stopped" && Date.now() / 1000 - s.ts < FRESH_STOP_S
+
+function renderShared(st, cards) {
+  const { ram, cpu } = st
+  const mine = cards.map(c => c.users?.[app.me]).filter(Boolean)
+  const kills = st.pending_kills || []
+  const myKills = kills.filter(k => k.user === app.me)
+  const lost = (ram.stops || []).filter(s => s.user === app.me && freshStop(ram, s))
+  const lostMib = lost.reduce((a, s) => a + s.size_mib, 0)
+  const waiting = ram.claims.filter(c => c.state === "waiting").length
+  const pool = sum(cards.map(c => c.pool_mib)), total = sum(cards.map(c => c.total_mib))
+  const reserved = sum(mine.map(u => u.allowance_mib - u.fair_share_mib)), limit = reserved + sum(cards.map(c => c.users?.[app.me]?.fair_share_mib ?? c.fair_share_mib))
+  const ramPool = ram.cap_mib - ram.margin_mib
+  const ramOwn = allowance(claimSizes(ram, "size_mib").get(app.me) || 0, ram.share_mib, size)
+  const ramMine = ram.users[app.me], cpuMine = cpu?.users[app.me]
+  const cpuPool = cpu?.pool_milli ?? cpu?.total_milli, cpuUsed = cpu?.pool_milli == null ? cpu?.used_milli : cpu.used_milli - cpu.system_milli
+  $("tiles").innerHTML = [
+    ownTile("GPU memory", { fmt: size, used: sum(cards.map(c => c.used_mib - (c.system_mib || 0))), total: pool, own: sum(mine.map(u => u.used_mib)), excess: gpuExcess(cards, app.me), limit,
+      rows: [["limit now", size(limit)], [`your ${gpuKinds(mine)}`, size(reserved)], ["plus your share now", size(limit - reserved)]],
+      line: "Excess is stopped when the card runs short, sometimes at once.", doomed: myKills.length > 0,
+      alerts: [[kills.length ? `${kills.length} pending ${kills.length === 1 ? "kill" : "kills"}${myKills.length ? `, ${myKills.length === kills.length ? "" : `${myKills.length} `}yours` : ""}` : "", "red"]] }),
+    ownTile("RAM", { fmt: size, used: ram.held_mib, total: ramPool, own: ramMine?.held_mib || 0, excess: ramExcess(ram, ramMine),
+      limit: ramOwn.limit, rows: [...ramOwn.rows, ["claimable now", size(ram.claimable_mib)]], gone: lost.reduce((a, s) => a + Math.min(s.size_mib, s.loan_mib), 0),
+      line: ram.mode === "log" ? "This is a trial, nothing is stopped yet." : "Excess can be stopped without warning.",
+      alerts: [[lost.length ? `${size(lostMib)} stopped ${minutesAgo(lost[0].ts)}` : "", "red"], [waiting ? `${waiting} ${waiting === 1 ? "claim" : "claims"} waiting` : "", ""]] }),
+    !cpu ? "" : cpu.share_milli == null ? useTile("CPU", cpuUsed, cpuPool, cpuMine?.used_milli || 0) : ownTile("CPU", { fmt: coresText, short: v => gbn(v / 1000), used: cpuUsed, total: cpuPool, own: cpuMine?.used_milli || 0, excess: cpuExcess(cpu, cpuMine),
+      ...allowance(claimSizes(cpu, "size_milli").get(app.me) || 0, cpu.share_milli, coresText), line: "Excess is slowed down first." }),
+  ].join("")
+  const names = sharedNames(cards, ram, cpu)
+  renderBar(cards, names)
+  $("barNote").textContent = ""
+  $("bars").innerHTML += ramBar(ram, names) + (cpu ? cpuBar(cpu, names) : "")
+  drawLegend(names)
+  renderSharedUsers(cards, ram, cpu, new Set(kills.map(k => k.user)))
+  renderSharedKills(kills)
+  renderStops(ram)
+  renderJobs(st.claims || [], st.bookings || [], ram, cpu?.claims && cpu)
+}
+
+function ramBar(ram, names) {
+  const claims = claimSizes(ram, "size_mib")
+  const reserved = names.map(name => ({ name, tier: "claim", v: claims.get(name) || 0, use: ram.users[name]?.used_mib, of: ram.users[name] && claims.get(name), label: `${name}, claim` }))
+  const loose = names.filter(name => ram.users[name])
+    .map(name => ({ name, tier: "unreserved", v: ram.users[name].held_mib - ram.users[name].used_mib, excess: ramExcess(ram, ram.users[name]), label: `${name}, unreserved` }))
+  loose.push({ tier: "others loose", v: Math.round(ram.held_mib + ram.unused_mib - amount([...reserved, ...loose])), label: "others, unreserved" })
+  return `<div class="cardhead"><b>RAM</b><span class="note">${size(ram.held_mib)} used of ${size(ram.total_mib)}</span></div>` +
+    zonedBar({ fmt: size, total: ram.total_mib, pool: ram.cap_mib - ram.margin_mib, system: ram.total_mib - ram.cap_mib, free: ram.free_mib, reserved, loose: loose.filter(p => p.v >= FAINT_MIB) })
+}
+
+function cpuBar(cpu, names) {
+  const known = names.filter(name => cpu.users[name]).map(name => ({ name, u: cpu.users[name], claimed: Math.min(cpu.users[name].used_milli, cpu.users[name].claims_milli || 0) }))
+  const reserved = known.map(({ name, u, claimed }) => ({ name, tier: "claim", v: claimed, of: u.claims_milli, label: `${name}, claim` }))
+  const loose = known.map(({ name, u, claimed }) => ({ name, tier: "unreserved", v: u.used_milli - claimed, excess: cpuExcess(cpu, u), label: `${name}, unreserved` }))
+  const system = Math.max(cpu.system_milli, cpu.total_milli - (cpu.pool_milli ?? cpu.total_milli))
+  const mixed = (cpu.claims || []).some(c => c.state !== "waiting" && !cpu.users[c.user])
+  loose.push({ tier: mixed ? "others" : "others loose", v: cpu.used_milli - cpu.system_milli - amount([...reserved, ...loose]), label: mixed ? "others, reserved and unreserved" : "others, unreserved" })
+  return `<div class="cardhead"><b>CPU</b><span class="note">${coresText(cpu.used_milli)} used of ${coresText(cpu.total_milli)}</span></div>` +
+    zonedBar({ fmt: coresText, total: cpu.total_milli, pool: cpu.pool_milli, system, free: Math.max(0, cpu.total_milli - system - cpu.used_milli + cpu.system_milli), reserved, loose: loose.filter(p => p.v >= FAINT_MILLI), mixed })
+}
+
+function sharedNames(cards, ram, cpu) {
+  const used = new Map(usersByUse(cards).map(name => [name, cards.reduce((a, c) => a + (c.users?.[name]?.used_mib || 0), 0)]))
+  const ramClaims = claimSizes(ram, "size_mib")
+  const seen = name => cards.some(c => c.users?.[name]?.used_mib > 0 || c.users?.[name]?.active || ["booking", "claim"].some(tier => granted(c, name, tier) > 0)) ||
+    ramClaims.has(name) || ram.users[name]?.held_mib >= FAINT_MIB || cpu?.users[name]?.claims_milli > 0 || cpu?.users[name]?.used_milli >= FAINT_MILLI
+  for (const [name, u] of Object.entries(ram.users)) used.set(name, (used.get(name) || 0) + u.held_mib)
+  for (const name of [...ramClaims.keys(), ...Object.keys(cpu?.users || {})]) if (!used.has(name)) used.set(name, 0)
+  return [...used].filter(([name]) => seen(name)).sort((a, b) => (b[0] === app.me) - (a[0] === app.me) || b[1] - a[1]).map(([name]) => name)
+}
+
+function shortTime(ts) {
+  if (ts == null) return "?"
+  const day = new Date(ts * 1000).toDateString() === new Date().toDateString() ? {} : Math.abs(ts - Date.now() / 1000) < 6 * 86400 ? { weekday: "short" } : { month: "short", day: "numeric" }
+  return new Date(ts * 1000).toLocaleString(undefined, { hour: "2-digit", minute: "2-digit", hour12: false, ...day })
+}
+
+function sharedTable(cols, rows) {
+  const head = cols.map(([label, cls]) => `<th class="${cls || ""}">${label}</th>`).join("")
+  return `<table><thead><tr>${head}</tr></thead><tbody>${rows.join("")}</tbody></table>`
+}
+
+const sharedRow = (user, cells) => `<tr class="${user === app.me ? "me" : ""}">${cells}</tr>`
+
+function renderSharedUsers(cards, ram, cpu, doomed) {
+  const cols = [["User"], ["GPU"], ...(app.admin ? [["RAM"], ...(cpu ? [["CPU"]] : [])] : []), ["Last GPU use", app.admin ? "wide-only" : ""]]
+  const use = (v, excess, fmt, cls = "") => `<td>${some(v, fmt).replace(" ", "&nbsp;")}${some(excess, fmt) !== "-" ? ` <span class="note excess ${cls}">${fmt(excess)} excess</span>` : ""}</td>`
+  const rows = sharedNames(cards, ram, cpu).filter(name => app.admin || cards.some(c => c.users?.[name])).map(name => {
+    const on = cards.map(c => c.users?.[name]).filter(Boolean)
+    const r = ram.users[name], c = cpu?.users[name], tone = name === app.me ? "" : "calm"
+    const last = Math.max(...on.map(u => u.last_seen || 0))
+    const seen = on.some(u => u.active || u.used_mib > 0) ? "now" : last > 0 ? shortTime(last) : "-"
+    return sharedRow(name, `<td>${dot(name)}</td>` + use(sum(on.map(u => u.used_mib)), gpuExcess(cards, name), size, doomed.has(name) ? "doomed" : tone) +
+      (app.admin ? use(r?.held_mib, ramExcess(ram, r), size, tone) + (cpu ? use(c?.used_milli, cpuExcess(cpu, c), coresText, tone) : "") : "") +
+      `<td class="${app.admin ? "wide-only" : ""}">${seen}</td>`)
+  })
+  $("users").innerHTML = rows.length ? sharedTable(cols, rows) : table([], [], "Nobody uses the card")
+}
+
+function renderSharedKills(kills) {
+  const multi = manyCards()
+  const cols = [["User"], ...(multi ? [["Card"]] : []), ["PID", "num"], ["GPU", "num"], ["Stops"], ["Reason"]]
+  $("kills").innerHTML = sharedTable(cols, kills.map(k => sharedRow(k.user, `<td>${dot(k.user)}</td>${multi ? `<td>${esc(gpuLabel(k.card))}</td>` : ""}<td class="num">${esc(k.pid)}</td>` +
+    `<td class="num">${size(k.mib)}</td><td class="deadline" data-tip="SIGTERM ${esc(fmtTime(k.term_at, false))}, SIGKILL ${esc(fmtTime(k.kill_at, false))}">${countdown(k.term_at)}</td><td>${esc(k.reason)}</td>`)))
+}
+
+function renderStops(ram) {
+  const all = ram.stops || [], shown = all.slice(0, STOPS_SHOWN)
+  $("stopsTitle").textContent = ram.mode === "log" ? "Would have been stopped" : "Recently stopped"
+  $("stopsNote").textContent = all.length > shown.length ? `${shown.length} of ${all.length}` : ""
+  const cols = [["User"], ["Program"], ["RAM", "num"], ["When"], ["Reason"]]
+  $("stops").innerHTML = sharedTable(cols, shown.map(s => sharedRow(s.user, `<td>${dot(s.user)}</td><td class="program">${esc(s.program)}${s.result === "failed" ? ' <span class="note">did not exit</span>' : ""}</td>` +
+    `<td class="num">${size(s.size_mib)}</td>${freshStop(ram, s) ? `<td class="fresh num" style="text-align: left" data-tip="${esc(shortTime(s.ts))}">${minutesAgo(s.ts)}</td>` : `<td>${esc(shortTime(s.ts))}</td>`}<td>claim&nbsp;${esc(s.claim)} of&nbsp;${esc(s.claimant)}</td>`)))
+}
+
+function partAt(wrap, ev) {
+  const reach = ev.pointerType === "touch" ? 10 : 5
+  const parts = [...wrap.querySelectorAll("[data-tip]")].map(el => {
+    const b = el.getBoundingClientRect()
+    return { el, thin: b.width < 2 * reach, off: Math.abs(ev.clientX - (b.left + b.right) / 2), out: Math.max(b.left - ev.clientX, ev.clientX - b.right, 0) }
+  })
+  const thin = parts.filter(p => p.thin && p.off <= reach).sort((a, b) => a.off - b.off)
+  return (thin[0] || parts.sort((a, b) => a.out - b.out || a.thin - b.thin)[0]).el
+}
+
+function showTip(ev) {
+  const at = `${ev.clientX},${ev.clientY}`, wrap = ev.target.closest?.(".barwrap")
+  if (app.refocus || (ev.type === "pointermove" && !wrap)) return
+  if (ev.type !== "focusin") {
+    if (at === app.tipAt) return
+    app.tipAt = at
+  }
+  const el = wrap && ev.type !== "focusin" ? partAt(wrap, ev) : ev.target.closest?.("[data-tip], [data-rows]"), tip = $("tip")
+  if (ev.type === "pointermove" && el.classList.contains("lit")) return
+  for (const lit of document.querySelectorAll(".lit")) lit.classList.remove("lit")
+  if (wrap) el?.classList.add("lit")
+  tip.style.display = el ? "block" : "none"
+  if (!el) return
+  if (el.dataset.rows) tip.innerHTML = `<dl>${JSON.parse(el.dataset.rows).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl><p>${esc(el.dataset.line)}</p>`
+  else {
+    const [head, ...lines] = el.dataset.tip.split("\n")
+    tip.innerHTML = lines.length ? [`<b>${esc(head)}</b>`, ...lines.map(esc)].join("<br>") : esc(head)
+  }
+  const b = el.getBoundingClientRect()
+  tip.style.left = `${Math.max(16, Math.min(b.left + b.width / 2 - tip.offsetWidth / 2, document.documentElement.clientWidth - tip.offsetWidth - 16))}px`
+  const above = b.top - tip.offsetHeight - 6
+  tip.style.top = `${window.scrollY + (above >= 0 && !el.dataset.rows ? above : b.bottom + 6)}px`
+}
+
 function tile(k, v, s, cls = "") {
   return `<div class="tile ${cls}"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s">${esc(s)}</div></div>`
 }
 
 const byUse = users => Object.entries(users || {}).sort((a, b) => b[1].used_mib - a[1].used_mib)
 
-function renderBar(cards) {
-  const multi = cards.length > 1
-  const head = c => `<div class="cardhead"><b>GPU ${esc(c.index)}${c.name ? ` <span>${esc(c.name)}</span>` : ""}</b>` +
-    `<span class="note">${gb(c.used_mib)} used of ${gb(c.total_mib)}</span></div>`
-  $("bars").innerHTML = cards.map(c => head(c) + barHtml(c)).join("")
-  $("barNote").textContent = `${gb(sum(cards.map(c => c.used_mib)))} used of ${gb(sum(cards.map(c => c.total_mib)) || 1)}` +
-    (multi ? ` on ${cards.length} cards` : "")
+function usersByUse(cards) {
   const used = new Map()
   for (const c of cards) for (const [name, u] of Object.entries(c.users || {})) used.set(name, (used.get(name) || 0) + u.used_mib)
-  const order = [...used].sort((a, b) => b[1] - a[1])
-  const people = order.map(([name]) => `<span><i class="booking" style="--c: ${userColor(name)}"></i>${esc(name)}</span>`)
-  $("legend").innerHTML = people.join("") +
-    `<span><i class="booking"></i>booking</span><span><i class="claim"></i>claim</span><span><i class="unreserved"></i>unreserved</span>` +
-    `<span><i class="system"></i>system</span><span><i class="free"></i>free</span>`
+  return [...used].sort((a, b) => b[1] - a[1]).map(([name]) => name)
 }
 
-function barHtml(card) {
-  const total = card.total_mib || 1
-  const w = mib => `${(mib / total * 100).toFixed(3)}%`
-  const segs = []
-  for (const [name, u] of byUse(card.users)) {
-    for (const tier of ["booking", "claim", "unreserved"]) {
-      const mib = u[tier + "_mib"] || 0
-      if (mib > 0) segs.push(`<div class="seg ${tier}" style="--c: ${userColor(name)}; width: ${w(mib)}" title="${esc(name)} ${tier} ${gb(mib)}"></div>`)
-    }
+const amount = parts => parts.reduce((a, p) => a + Math.max(0, p.v), 0)
+
+function zonedBar(z) {
+  const { fmt, total } = z
+  const at = v => `${(v / total * 100).toFixed(3)}%`
+  const held = amount(z.reserved) + amount(z.loose)
+  const system = some(z.system, fmt) === "-" ? 0 : z.system
+  const headroom = z.pool == null ? 0 : Math.max(0, total - Math.max(z.pool, held) - system)
+  const segs = (parts, all = "") => parts.filter(p => p.v > 0).map(p => `<div class="seg ${p.tier}"${p.name ? ` data-who="${esc(p.name)}"` : ""} style="--c: ${p.name ? userColor(p.name) : "var(--system)"}; width: ${at(p.v)}" ` +
+    `${partTip(p.label, usedOf(p.use ?? p.v, p.of, fmt) + excessNote(p, fmt) + (p.note || ""), all)}></div>`).join("")
+  const split = '<div class="split"></div>'
+  const zones = [["reserved", z.reserved], ["unreserved", z.loose]].filter(([, parts]) => amount(parts) > 0)
+  const inAll = (name, parts) => z.mixed ? `reserved and unreserved ${fmt(held)} in all` : `${name} ${fmt(amount(parts))} in all`
+  const rest = [{ tier: "headroom", v: headroom, label: "headroom", note: ", can be used but not claimed" }, { tier: "system", v: system, label: "system" }]
+  return `<div class="barwrap"><div class="bar">${zones.map(([name, parts]) => segs(parts, inAll(name, parts))).join(split)}${zones.length ? split : ""}` +
+    `<div class="seg free" ${partTip("free", fmt(z.free))}></div>${segs(rest)}</div>` +
+    (z.pool == null ? "" : `<div class="mark" ${partTip("pool, shared by all users", fmt(z.pool))} style="left: calc(${at(z.pool)} - 1px)"></div>`) + "</div>"
+}
+
+function drawLegend(names) {
+  const shown = new Set([...$("bars").querySelectorAll("[data-who]")].map(el => el.dataset.who))
+  $("legend").innerHTML = names.filter(name => shown.has(name)).map(name => `<span><i class="booking" style="--c: ${userColor(name)}"></i>${esc(name)}</span>`).join("") +
+    ($("bars").querySelector(".others") ? '<span><i class="others"></i>others</span>' : "")
+}
+
+function renderBar(cards, names = usersByUse(cards)) {
+  const multi = cards.length > 1
+  const head = c => `<div class="cardhead"><b>GPU ${esc(c.index)}${c.name ? ` <span>${esc(c.name)}</span>` : ""}</b>` +
+    `<span class="note">${size(c.used_mib)} used of ${size(c.total_mib)}</span></div>`
+  $("bars").innerHTML = cards.map(c => head(c) + barHtml(c, names)).join("")
+  $("barNote").textContent = `${size(sum(cards.map(c => c.used_mib)))} used of ${size(sum(cards.map(c => c.total_mib)) || 1)}` +
+    (multi ? ` on ${cards.length} cards` : "")
+  drawLegend(names)
+}
+
+function partTip(...lines) {
+  const text = lines.filter(Boolean).map(esc).join("\n")
+  return `data-tip="${text}" aria-label="${text}" role="img" tabindex="0"`
+}
+
+const excessNote = (p, fmt) => (app.admin || p.name === app.me) && some(p.excess, fmt) !== "-" ? `, ${fmt(p.excess).split(" ")[0]} excess` : ""
+const usedOf = (v, of, fmt) => of ? `${fmt(v).split(" ")[0]} of ${fmt(of)} used` : fmt(v)
+
+function granted(card, name, tier) {
+  const on = it => it.user === name && (it.card == null || it.card === card.index)
+  if (tier === "booking") return (app.state.bookings || []).filter(b => on(b) && b.active).reduce((a, b) => a + (b.guarantee_mib ?? b.shards * 1024), 0)
+  if (tier === "claim") return (app.state.claims || []).filter(c => on(c) && c.state !== "waiting").reduce((a, c) => a + (c.grant_mib || 0), 0)
+  return 0
+}
+
+function keepFocus(box, render) {
+  const spots = () => [...box.querySelectorAll("[tabindex], button")]
+  const at = spots().indexOf(document.activeElement), lit = spots().findIndex(el => el.classList.contains("lit"))
+  render()
+  spots()[lit]?.classList.add("lit")
+  if (at < 0) return
+  app.refocus = true
+  spots()[at]?.focus({ preventScroll: true })
+  app.refocus = false
+}
+
+function barHtml(card, names) {
+  const on = names.filter(name => card.users?.[name])
+  const parts = (name, tier, label) => {
+    const use = card.users[name][tier + "_mib"] || 0, of = granted(card, name, tier)
+    return { name, tier, v: Math.max(use, of), use, of, label: `${name}, ${label}` }
   }
-  if (card.system_mib > 0) segs.push(`<div class="seg system" style="width: ${w(card.system_mib)}" title="system ${gb(card.system_mib)}"></div>`)
-  const free = Math.max(0, total - card.used_mib)
-  segs.push(`<div class="seg free" title="free ${gb(free)}"></div>`)
-  const poolPct = (card.pool_mib / total * 100).toFixed(3)
-  return `<div class="barwrap"><div class="bar">${segs.join("")}</div>` +
-    `<div class="mark" style="left: calc(${poolPct}% - 1px)"><span>pool ${gb(card.pool_mib)}</span></div>` +
-    `<div class="headroom" style="left: ${poolPct}%"><span>headroom ${gb(total - card.pool_mib)}</span></div>` +
-    `<div class="scale">0 to ${gb(total)}, free ${gb(free)}</div></div>`
+  const reserved = on.flatMap(name => [parts(name, "booking", "booking"), parts(name, "claim", "claim")])
+  const loose = on.map(name => ({ ...parts(name, "unreserved", "unreserved"), excess: gpuExcess([card], name) }))
+  const total = card.total_mib || 1, system = card.system_mib || 0, held = amount(reserved) + amount(loose)
+  return zonedBar({ fmt: size, total, pool: card.pool_mib, system, reserved, loose, free: Math.max(0, Math.min(card.pool_mib, total - system) - held) })
 }
 
 function renderUsers(cards) {
@@ -803,23 +1170,47 @@ function renderKills(kills) {
   $("kills").innerHTML = table(cols, rows, "No processes are scheduled to be killed")
 }
 
-function renderJobs(claims, bookings) {
+function jobSizes(r, ram, cpu) {
+  const cell = (label, v, fmt, extra = "") => `<td class="num${v ? "" : " none"}" data-label="${label}">${v ? fmt(v) : "-"}${extra}</td>`
+  const part = r.grant != null && r.grant !== r.req ? ` <span class="note">${size(r.grant)} granted</span>` : ""
+  return cell("GPU", r.req, size, part) + cell("RAM", ram.get(r.id)?.size_mib, size) + (cpu ? cell("CPU", cpu.get(r.id)?.size_milli, coresText) : "")
+}
+
+function ramNote(c) {
+  if (c?.state === "trial") return ""
+  if (!c?.short_mib) return ""
+  const left = c.state === "waiting" && c.wait_until ? ` data-tip="gives up in ${fmtDur(c.wait_until - Date.now() / 1000)}" tabindex="0"` : ""
+  return `<span${left}>${size(c.short_mib)} short</span>`
+}
+
+function renderJobs(claims, bookings, ram, cpu) {
   const multi = manyCards()
-  const cols = [{ label: "" }, { label: "ID", num: 1 }, { label: "User" }, ...(multi ? [{ label: "Card" }] : []), { label: "Kind" }, { label: "Request", num: 1 }, { label: "Grant", num: 1 }, { label: "State" }, { label: "Start" }, { label: "End" }]
+  const byId = block => new Map((block?.claims || []).map(c => [c.id, c]))
+  const ramOf = byId(ram), cpuOf = cpu && byId(cpu)
+  const sizes = ram ? [{ label: "GPU", num: 1 }, { label: "RAM", num: 1 }, ...(cpu ? [{ label: "CPU", num: 1 }] : [])] : [{ label: "Request", num: 1 }, { label: "Grant", num: 1 }]
+  const cols = [{ label: "" }, { label: "ID", num: 1 }, { label: "User" }, ...(multi ? [{ label: "Card" }] : []), { label: "Kind" }, ...sizes, { label: "State" }, { label: "Start" }, { label: "End" }]
   const jobs = [
     ...bookings.map(b => ({ id: b.id, user: b.user, kind: "booking", req: b.shards * 1024,
       grant: b.state === "running" ? b.guarantee_mib ?? b.shards * 1024 : null,
       state: b.state === "running" && !b.active ? "starting" : b.state, protected: b.protected, start: b.start, end: b.end, card: b.card })),
     ...claims.map(c => ({ id: c.id, user: c.user, kind: "claim", req: c.request_mib, grant: c.grant_mib, state: c.state,
       start: c.first_seen, end: c.end, activeAt: c.state === "waiting" ? c.active_at : null, card: c.card })),
-  ].sort(byStart)
+  ]
+  const known = new Set(jobs.map(r => r.id))
+  for (const c of [...ramOf.values(), ...(cpuOf?.values() || [])]) {
+    if (known.has(c.id)) continue
+    known.add(c.id)
+    jobs.push({ id: c.id, user: c.user, kind: "claim", req: c.gpu_mib, grant: null, state: c.state, start: c.start, end: c.end, bare: true })
+  }
+  for (const r of jobs) if (["waiting", "short", "trial"].includes(ramOf.get(r.id)?.state)) r.state = ramOf.get(r.id).state
+  jobs.sort(byStart)
   app.jobRows = new Map(jobs.map(r => [String(r.id), r]))
-  const rows = jobs.map(r => `<tr class="expandable ${r.user === app.me ? "me" : ""}" data-job="${esc(r.id)}" tabindex="0" aria-expanded="false">` +
-    `<td><span class="caret">+</span></td><td class="num">${esc(r.id)}</td><td>${dot(r.user)}</td>` +
+  const rows = jobs.map(r => `<tr class="${r.bare ? "" : "expandable "}${r.user === app.me ? "me" : ""}" data-job="${esc(r.id)}"${r.bare ? "" : ' tabindex="0" aria-expanded="false"'}>` +
+    `<td>${r.bare ? "" : '<span class="caret">+</span>'}</td><td class="num">${esc(r.id)}</td><td>${dot(r.user)}</td>` +
     (multi ? `<td>${esc(gpuLabel(r.card))}</td>` : "") +
-    `<td>${r.kind}</td><td class="num">${gb(r.req)}</td><td class="num">${gb(r.grant)}</td>` +
-    `<td>${stateTags(r)}${r.activeAt ? ` <span class="note">active ${countdown(r.activeAt)}</span>` : ""}</td>` +
-    `<td>${fmtTime(r.start)}</td><td>${fmtTime(r.end)}</td></tr>`)
+    `<td>${r.kind}</td>${ram ? jobSizes(r, ramOf, cpuOf) : `<td class="num">${gb(r.req)}</td><td class="num">${gb(r.grant)}</td>`}` +
+    `<td class="what">${stateTags(r)}${ramNote(ramOf.get(r.id)) ? ` <span class="note">${ramNote(ramOf.get(r.id))}</span>` : ""}${r.activeAt ? ` <span class="note">active ${countdown(r.activeAt)}</span>` : ""}</td>` +
+    (ram ? `<td class="from">${shortTime(r.start)}</td><td class="to">${shortTime(r.end)}</td></tr>` : `<td>${fmtTime(r.start)}</td><td>${fmtTime(r.end)}</td></tr>`))
   const html = table(cols, rows, "No claims or bookings right now")
   if (html === app.jobsHtml) return
   app.jobsHtml = html
@@ -1940,7 +2331,17 @@ function wire() {
     if (pop) reviewChoice(pop)
   })
   document.addEventListener("click", ev => { if (!ev.target.closest(".review")) closeReviews(null) })
-  document.addEventListener("keydown", ev => { if (ev.key === "Escape") closeReviews(null) })
+  document.addEventListener("keydown", ev => {
+    if (ev.key !== "Escape") return
+    closeReviews(null)
+    $("tip").style.display = "none"
+  })
+  document.addEventListener("pointerover", showTip)
+  document.addEventListener("pointermove", showTip)
+  $("bars").addEventListener("mousedown", ev => {
+    if (ev.target.closest(".barwrap")) ev.preventDefault()
+  })
+  document.addEventListener("focusin", showTip)
   window.addEventListener("resize", () => closeReviews(null))
   document.addEventListener("scroll", ev => { if (!ev.target.closest || !ev.target.closest(".pop")) closeReviews(null) }, true)
   window.addEventListener("popstate", ev => {
