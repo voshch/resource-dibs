@@ -32,6 +32,7 @@ groups name who may use it and who approves.
 | `slurm/job_submit.lua` | slurmctld | holds bookings until approved, checks claims |
 | `sbin/dibs-outbox` | root | hands queued notices to your notify command |
 | `sbin/dibs-metrics` | root | optional: RAM, CPU and disk history per user |
+| `sbin/dibs-ram` | root | optional: logs which work RAM claims would stop, stops nothing |
 | `sbin/dibs-beat`, `dibs-beat-recv` | root | optional: uptime checks, heartbeat to a second machine |
 | `sbin/dibs-maint` | root | optional: maintenance windows, closes logins while one runs |
 | `contrib/google-chat` | root | optional: approve by replying in a Google Chat space |

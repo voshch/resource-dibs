@@ -6,6 +6,7 @@ extend-include = [
   "sbin/dibs-dashboard",
   "sbin/dibs-metrics",
   "sbin/dibs-outbox",
+  "sbin/dibs-ram",
   "sbin/dibs-watchdog",
   "contrib/google-chat/dibs-google-chat",
   "examples/notify-mail",
