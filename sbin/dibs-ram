@@ -1,0 +1,1741 @@
+#!/usr/bin/env python3
+"""
+dibs-ram - decide which work RAM claims would stop, and log it.
+
+A claim is a Slurm job in commons with the comment mem:N. Every reading adds up
+what each user holds, what active claims keep free and what is on loan: the part above
+the larger of the user's share and claims. A new claim is admitted or refused once. When RAM is short for
+it, the user with the largest loan would lose the smallest program that covers it. This
+version only decides: planned programs count as gone, nothing on the box changes.
+"""
+
+import argparse
+import collections
+import json
+import logging
+import os
+import pwd
+import re
+import resource
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections import namedtuple
+from dataclasses import asdict, dataclass, field, replace
+
+log = logging.getLogger("dibs-ram")
+MIB = 1 << 20
+GIB = 1 << 30
+FIRST_UID = 1000
+SYSTEM_UID = 60000
+PAGE = os.sysconf("SC_PAGE_SIZE")
+CLK_TCK = os.sysconf("SC_CLK_TCK")
+PERSIST_VERSION = 1
+READ_TIMEOUT_S = 2
+SCAN_DEADLINE_S = 20
+WALK_DEADLINE_S = 5
+WALK_MAX = 200000
+MAX_STUCK = 8
+STALE_S = 20
+DEFEND_S = 120
+CAP_WINDOW_S = 600
+FILES_EVERY_S = 600
+STATUS_EVERY_S = 600
+SAMPLE_EVERY_S = 60
+IDLE_BELOW = 0.1
+IDLE_END_S = 1800
+STATE_EVERY_S = 5
+CPU_WINDOW_S = 10
+SAVE_EVERY_S = 30
+FITS = 2
+PAUSE_MIN_S = 2
+PAUSE_MAX_S = 60
+SIZED_UNITS = 20
+SIZING_ROUNDS = 5
+ROUND_UNITS = 20
+INIT_MAX = 100 * MIB
+STOPS_KEEP_S = 86400
+STOPS_KEEP = 200
+CLAIM_RE = re.compile(r"mem:([1-9][0-9]{0,5})(?: gpu:([1-9][0-9]{0,5})(?:@([0-9]{1,3}))?)?")
+GPU_RE = re.compile(r"gpu:([0-9]+)(?:@([0-9]+))?")
+SLICE_RE = re.compile(r"user-([0-9]+)\.slice")
+CONTAINER_RE = re.compile(r"(?:^|.*/)(?:libpod-)?([0-9a-f]{64})(?:\.scope)?(?=/|$)")
+SERVICE_RE = re.compile(r"user@[0-9]+\.service/(?:[^/]+\.slice/)*[^/]+\.service(?=/|$)")
+MANAGER_RE = re.compile(r"user@[0-9]+\.service/(?:init\.scope|session\.slice)(?:/|$)")
+OWN_SCOPE_RE = re.compile(r"(?:^|/)dibs-[0-9]+\.scope(?:/|$)")
+MAPPING_RE = re.compile(r"[0-9a-f]+-[0-9a-f]+ \S+ \S+ ([0-9a-f]+):[0-9a-f]+ \d+\s*(.*)")
+INTERPRETER_RE = re.compile(r"(?:python|ruby|perl|node|java|bash|sh|dash|zsh)[0-9.]*")
+WRAPPERS = frozenset("timeout env nice ionice nohup stdbuf time setsid taskset flock xargs".split())
+SHELLS = frozenset("sh dash bash zsh fish ksh tcsh".split())
+EXEMPT = SHELLS | frozenset(
+    "sshd sshd-session sshd-auth sftp-server login su sudo tmux screen systemd systemd-executor "
+    "dbus-daemon dbus-broker dbus-broker-launch dbus-run-session dbus-launch Xorg xrdp xrdp-sesman xrdp-sesexec "
+    "xrdp-chansrv xfwm4 openbox mutter kwin_x11 kwin_wayland xfce4-session xfce4-panel xfdesktop xfsettingsd "
+    "gnome-shell gnome-session plasmashell ksmserver podman conmon catatonit pasta pasta.avx2 slirp4netns".split()
+)
+EXEMPT_DIRS = (
+    "/usr/bin",
+    "/usr/sbin",
+    "/usr/libexec",
+    "/usr/lib/systemd",
+    "/usr/lib/openssh",
+    "/usr/lib/xorg",
+    "/usr/libexec/podman",
+)
+SHARED_DIRS = ("/tmp", "/tmp/shared", "/dev/shm")
+
+Mem = namedtuple("Mem", "core current low shmem")
+Reading = namedtuple("Reading", "total cap current slices rest guarded")
+Row = namedtuple("Row", "id user part mem gpu card start end")
+Proc = namedtuple("Proc", "pid ppid uid comm start rss est ns cgroup exempt")
+Mount = namedtuple("Mount", "path dev root kind")
+Settings = namedtuple(
+    "Settings",
+    "share margin claim_max small free wait_s",
+    defaults=(4 * GIB, 4 * GIB, 40 * GIB, 8 * GIB, 24 * GIB, 600),
+)
+View = namedtuple("View", "cap low current held totals loans above unused free claimable")
+
+
+@dataclass
+class Claim:
+    """One RAM claim as kept from its first sighting to the end of its job."""
+
+    id: int
+    user: str
+    size: int
+    gpu: int | None = None
+    state: str = "waiting"
+    first: float = 0.0
+    start: float | None = None
+    end: float | None = None
+    fits: int = 0
+    next: float = 0.0
+    pause: float = 0.0
+    reason: str = ""
+    used: int = 0
+    peak: int = 0
+    short: int = 0
+    samples: int = 0
+    sampled: int = 0
+    idle: int = 0
+    at_start: int = 0
+    quiet: dict = field(default_factory=dict)
+    would_end: list = field(default_factory=list)
+
+
+@dataclass
+class Unit:
+    """One program that would be stopped as a whole."""
+
+    key: str
+    kind: str
+    user: str
+    root: int
+    procs: list = field(default_factory=list)
+    est: int = 0
+    size: int | None = None
+    sizes: dict = field(default_factory=dict)
+    exact: bool = True
+    own_scope: bool = False
+    program: str = ""
+    under: str = ""
+
+
+class Reader:
+    """Runs reads in a thread that is left behind when one of them hangs."""
+
+    def __init__(self):
+        self.left = []
+
+    def each(self, fn, items, timeout=READ_TIMEOUT_S, deadline=None):
+        """[result or exception of fn(item)], TimeoutError for an item over timeout and for all past the deadline."""
+        items, out = list(items), []
+        until = None if deadline is None else time.monotonic() + deadline
+        while len(out) < len(items):
+            self.left = [t for t in self.left if t.is_alive()]
+            if len(self.left) >= MAX_STUCK or (until is not None and time.monotonic() >= until):
+                return out + [TimeoutError("not read")] * (len(items) - len(out))
+            run = {"out": [], "since": time.monotonic(), "off": False}
+            lock, done = threading.Lock(), threading.Event()
+            thread = threading.Thread(
+                target=self.work, args=(fn, items[len(out) :], run, lock, done, until), daemon=True
+            )
+            thread.start()
+            while not done.wait(max(0.01, run["since"] + timeout - time.monotonic())):
+                with lock:
+                    if time.monotonic() >= run["since"] + timeout:
+                        run["off"] = True
+                        break
+            with lock:
+                out += run["out"]
+                if run["off"]:
+                    out.append(TimeoutError("read hangs"))
+                    self.left.append(thread)
+        return out[: len(items)]
+
+    @staticmethod
+    def work(fn, items, run, lock, done, until):
+        for item in items:
+            if until is not None and time.monotonic() >= until:
+                break
+            try:
+                result = fn(item)
+            except Exception as e:
+                result = e
+            with lock:
+                if run["off"]:
+                    return
+                run["out"].append(result)
+                run["since"] = time.monotonic()
+        done.set()
+
+    def call(self, fn, *args, timeout=READ_TIMEOUT_S):
+        """fn(*args), TimeoutError when it takes longer."""
+        result = self.each(lambda _: fn(*args), [None], timeout)[0]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def slurp(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+def login_name(uid):
+    """Login of a regular uid, the number itself without a passwd entry, None for system accounts."""
+    if uid < FIRST_UID or uid >= SYSTEM_UID:
+        return None
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)
+
+
+def subuid_ranges(path="/etc/subuid"):
+    """[(first, last, login)] of the subordinate uids that rootless containers use."""
+    out = []
+    try:
+        for line in slurp(path).splitlines():
+            name, start, count = line.strip().split(":")[:3]
+            out.append((int(start), int(start) + int(count) - 1, name))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def owner_name(uid, ranges):
+    """Login that owns a file with uid, None for system files."""
+    if uid < SYSTEM_UID:
+        return login_name(uid)
+    return next((name for low, high, name in ranges if low <= uid <= high), None)
+
+
+# ---- what the box says ----
+
+
+def stat_fields(text):
+    out = {}
+    for line in text.splitlines():
+        key, _, value = line.partition(" ")
+        if key in ("anon", "shmem", "kernel", "slab_reclaimable"):
+            out[key] = int(value)
+    return out
+
+
+def limit(text, unlimited):
+    text = text.strip()
+    return unlimited if text == "max" else int(text)
+
+
+def read_mem(path):
+    """Mem of one cgroup. core is what only the end of its work frees, low is the cache the kernel must leave it."""
+    s = stat_fields(slurp(f"{path}/memory.stat"))
+    return Mem(
+        s["anon"] + s["shmem"] + s["kernel"] - s["slab_reclaimable"],
+        int(slurp(f"{path}/memory.current")),
+        limit(slurp(f"{path}/memory.min"), sys.maxsize),
+        s["shmem"],
+    )
+
+
+def held_of(mem, gone=0):
+    """Bytes held without the part of programs counted as gone."""
+    return max(0, mem.core - gone, min(mem.current - gone, mem.low))
+
+
+def read_memory(cgroup_root, proc_root, users, headroom):
+    """Reading of the cap, every user slice, and whether os-headroom runs."""
+    top = os.path.join(cgroup_root, users)
+    total = next(
+        int(line.split()[1]) * 1024 for line in slurp(f"{proc_root}/meminfo").splitlines() if "MemTotal" in line
+    )
+    slices, cores = {}, 0
+    for name in os.listdir(top):
+        m = SLICE_RE.fullmatch(name)
+        if not m:
+            continue
+        try:
+            mem = read_mem(os.path.join(top, name))
+        except FileNotFoundError:
+            continue
+        login = login_name(int(m.group(1)))
+        if login is not None:
+            slices[login] = mem
+            cores += mem.core
+    whole = read_mem(top)
+    guarded = True
+    if headroom:
+        try:
+            guarded = bool(slurp(os.path.join(cgroup_root, "system.slice", headroom, "cgroup.procs")).strip())
+        except FileNotFoundError:
+            guarded = False
+    cap = min(total, limit(slurp(f"{top}/memory.max"), total))
+    return Reading(total, cap, whole.current, slices, max(0, whole.core - cores), guarded)
+
+
+def read_cpu(cgroup_root, users):
+    """{login: CPU microseconds used so far} of every user slice."""
+    out = {}
+    top = os.path.join(cgroup_root, users)
+    for name in os.listdir(top):
+        m = SLICE_RE.fullmatch(name)
+        login = login_name(int(m.group(1))) if m else None
+        if login is not None:
+            try:
+                out[login] = int(slurp(os.path.join(top, name, "cpu.stat")).split()[1])
+            except FileNotFoundError:
+                pass
+    return out
+
+
+def read_busy(proc_root):
+    """(CPU seconds the box was busy so far, its cores)."""
+    lines = slurp(f"{proc_root}/stat").splitlines()
+    ticks = [int(v) for v in lines[0].split()[1:9]]
+    return (sum(ticks) - ticks[3] - ticks[4]) / CLK_TCK, sum(bool(re.match(r"cpu[0-9]", line)) for line in lines)
+
+
+def read_pool(cgroup_root, users):
+    """Cores the users may run on, None when the cpuset cannot be read."""
+    try:
+        parts = slurp(os.path.join(cgroup_root, users, "cpuset.cpus.effective")).strip().split(",")
+        ranges = [[int(v) for v in part.split("-")] for part in parts]
+    except (OSError, ValueError):
+        return None
+    return sum(r[-1] - r[0] + 1 for r in ranges)
+
+
+def cpu_block(old, new, pool=None):
+    """The CPU block between two readings (time, {login: microseconds}, busy seconds, cores)."""
+    span = new[0] - old[0]
+    users = {u: max(0, n - old[1].get(u, 0)) / 1000 / span for u, n in new[1].items()}
+    total = new[3] * 1000
+    used = min(total, max((new[2] - old[2]) * 1000 / span, sum(users.values())))
+    return {
+        "mode": "log",
+        "total_milli": total,
+        "pool_milli": total if pool is None else min(total, pool * 1000),
+        "system_milli": round(max(0, used - sum(users.values()))),
+        "used_milli": round(used),
+        "users": {u: {"used_milli": round(n)} for u, n in sorted(users.items())},
+    }
+
+
+def slurm_number(value):
+    """A Slurm JSON number object as a number, None when unset, infinite or zero."""
+    if isinstance(value, dict):
+        if not value.get("set") or value.get("infinite"):
+            return None
+        value = value.get("number")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+        return None
+    return value
+
+
+def parse_comment(text):
+    """(GB of RAM or None, GB of GPU memory or None, card or None) of a claim comment, None for any other text."""
+    m = CLAIM_RE.fullmatch(text)
+    if m:
+        return tuple(None if v is None else int(v) for v in m.groups())
+    m = GPU_RE.fullmatch(text)
+    if m:
+        return None, int(m.group(1)), None if m.group(2) is None else int(m.group(2))
+    return None
+
+
+def parse_squeue(text):
+    """[Row] of the running jobs in `squeue --json -a`."""
+    jobs = json.loads(text)["jobs"]
+    if not isinstance(jobs, list):
+        raise ValueError("jobs is not a list")
+    rows = []
+    for j in jobs:
+        jid, user, states = j.get("job_id"), j.get("user_name"), j.get("job_state")
+        if type(jid) is not int or not isinstance(user, str) or not user or not isinstance(states, list):
+            continue
+        if "RUNNING" not in states:
+            continue
+        comment = j.get("comment")
+        mem, gpu, card = (parse_comment(comment) if isinstance(comment, str) else None) or (None, None, None)
+        rows.append(
+            Row(
+                jid,
+                user,
+                j.get("partition"),
+                mem,
+                gpu,
+                card,
+                slurm_number(j.get("start_time")),
+                slurm_number(j.get("end_time")),
+            )
+        )
+    return rows
+
+
+def job_memory(cgroup_root, ids):
+    """{job id: bytes held} of the Slurm jobs that have a cgroup."""
+    base = os.path.join(cgroup_root, "system.slice")
+    scopes = [n for n in os.listdir(base) if n.endswith("slurmstepd.scope")] if ids else []
+    out = {}
+    for scope in scopes:
+        for jid in ids:
+            try:
+                out[jid] = max(0, read_mem(os.path.join(base, scope, f"job_{jid}")).core)
+            except FileNotFoundError:
+                pass
+    return out
+
+
+def parse_mounts(text):
+    """[Mount] of a mountinfo file."""
+    out = []
+    for line in text.splitlines():
+        left, _, right = line.partition(" - ")
+        f = left.split()
+        out.append(
+            Mount(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), f[4]), f[2], f[3], right.split()[0])
+        )
+    return out
+
+
+def walk_files(path, ranges):
+    """{login: bytes} of the files on one mount by their owner, up to WALK_MAX entries and WALK_DEADLINE_S."""
+    until = time.monotonic() + WALK_DEADLINE_S
+    dev = os.stat(path).st_dev
+    names, sizes, linked, todo, seen = {}, {}, set(), [path], 0
+    while todo:
+        try:
+            entries = list(os.scandir(todo.pop()))
+        except OSError:
+            continue
+        for e in entries:
+            seen += 1
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if st.st_dev != dev:
+                continue
+            if e.is_dir(follow_symlinks=False):
+                todo.append(e.path)
+            if st.st_nlink > 1 and not e.is_dir(follow_symlinks=False):
+                if st.st_ino in linked:
+                    continue
+                linked.add(st.st_ino)
+            if st.st_blocks:
+                sizes[st.st_uid] = sizes.get(st.st_uid, 0) + st.st_blocks * 512
+        if seen > WALK_MAX or time.monotonic() > until:
+            log.warning("%s has too many files, counted the first %d", path, seen)
+            break
+    for uid, size in sizes.items():
+        name = owner_name(uid, ranges)
+        if name is not None:
+            names[name] = names.get(name, 0) + size
+    return names
+
+
+def used_bytes(path):
+    s = os.statvfs(path)
+    return (s.f_blocks - s.f_bfree) * s.f_frsize
+
+
+def status_fields(text):
+    out = {}
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        out[key] = value.split()
+    return out
+
+
+def stat_start_rss(text):
+    """(start time in clock ticks, resident bytes) of /proc/PID/stat."""
+    f = text.rsplit(")", 1)[1].split()
+    return int(f[19]), int(f[21]) * PAGE
+
+
+def slice_pids(top):
+    """[(pid, cgroup path below top)] of everything in one user slice."""
+    out = []
+    for path, _, files in os.walk(top):
+        if "cgroup.procs" in files:
+            try:
+                text = slurp(os.path.join(path, "cgroup.procs"))
+            except OSError:
+                continue
+            rel = os.path.relpath(path, top)
+            out += [(int(p), rel) for p in text.split() if p != "0"]
+    return out
+
+
+class Programs:
+    """The host programs that are never stopped, known by the inode of their root-owned file."""
+
+    def __init__(self):
+        self.files, self.devs = {}, set()
+        for folder in EXEMPT_DIRS:
+            for name in EXEMPT:
+                try:
+                    st = os.stat(os.path.join(folder, name))
+                except OSError:
+                    continue
+                if st.st_uid == 0:
+                    self.files.setdefault((st.st_dev, st.st_ino), name)
+                    self.devs.add(st.st_dev)
+
+    def name_of(self, exe, comm):
+        """Name of the exempt program behind /proc/PID/exe, None for any other. comm decides when exe is unreadable."""
+        try:
+            st = os.stat(exe)
+            known = self.files.get((st.st_dev, st.st_ino))
+            if known is not None or st.st_uid != 0 or st.st_nlink or st.st_dev not in self.devs:
+                return known
+            name = os.path.basename(os.readlink(exe).removesuffix(" (deleted)"))
+        except PermissionError:
+            name = {"(sd-pam)": "systemd"}.get(comm, comm.split(":")[0])
+        except OSError:
+            return None
+        return name if name in EXEMPT else None
+
+
+def read_proc(proc_root, pid, cgroup, programs):
+    base = f"{proc_root}/{pid}"
+    s = status_fields(slurp(f"{base}/status"))
+    start, rss = stat_start_rss(slurp(f"{base}/stat"))
+    if "RssAnon" not in s:
+        return None
+    comm = " ".join(s["Name"])
+    return Proc(
+        pid,
+        int(s["PPid"][0]),
+        int(s["Uid"][0]),
+        comm,
+        start,
+        rss,
+        (int(s["RssAnon"][0]) + int(s["RssShmem"][0])) * 1024,
+        tuple(int(v) for v in s.get("NSpid", [str(pid)])),
+        cgroup,
+        programs.name_of(f"{base}/exe", comm),
+    )
+
+
+def container_of(cgroup):
+    m = CONTAINER_RE.match(cgroup)
+    return m.group(1) if m else None
+
+
+def service_of(cgroup):
+    m = SERVICE_RE.match(cgroup)
+    return m.group(0) if m else None
+
+
+def group_units(user, procs):
+    """[Unit] of one user slice, the processes of exempt programs in none of them."""
+    by_pid = {p.pid: p for p in procs}
+    inits, whole = set(), {}
+    for p in procs:
+        box = container_of(p.cgroup)
+        parent = by_pid.get(p.ppid)
+        if box and len(p.ns) > 1 and p.ns[-1] == 1 and (parent is None or container_of(parent.cgroup) != box):
+            inits.add(p.pid)
+            if p.est >= INIT_MAX:
+                whole[box] = p.pid
+    mains = {}
+    for p in procs:
+        service = service_of(p.cgroup)
+        parent = by_pid.get(p.ppid)
+        if service and (parent is None or service_of(parent.cgroup) != service):
+            mains.setdefault(service, []).append(p)
+    scripts = {
+        s: ps[0].pid
+        for s, ps in mains.items()
+        if all(p.exempt in SHELLS or p.exempt is None for p in ps) and any(p.exempt in SHELLS for p in ps)
+    }
+
+    def spared(p):
+        return p.uid < FIRST_UID or p.exempt is not None or p.pid in inits or bool(MANAGER_RE.match(p.cgroup))
+
+    def place(p):
+        box, service = container_of(p.cgroup), service_of(p.cgroup)
+        if box in whole:
+            return "container", box, whole[box]
+        if service in scripts and not box and p.uid >= FIRST_UID:
+            return "service", service, scripts[service]
+        if spared(p):
+            return None
+        seen = {p.pid}
+        while True:
+            parent = by_pid.get(p.ppid)
+            if parent is None or spared(parent) or parent.pid in seen:
+                return "program", str(p.pid), p.pid
+            seen.add(parent.pid)
+            p = parent
+
+    units = {}
+    for p in procs:
+        spot = place(p)
+        if spot is None:
+            continue
+        kind, key, root = spot
+        u = units.get((kind, key))
+        if u is None:
+            first = by_pid[root]
+            above = by_pid.get(first.ppid)
+            u = units[(kind, key)] = Unit(f"{kind}:{key}", kind, user, root, program=first.comm)
+            u.own_scope = bool(OWN_SCOPE_RE.search(first.cgroup))
+            u.under = above.comm if above else ""
+        u.procs.append(p)
+        u.est += p.est
+    return list(units.values())
+
+
+def deleted_shmem(text):
+    """Bytes of shared memory in smaps that disappear with the last process using them."""
+    total, counts, pss = 0, False, 0
+    for line in text.splitlines():
+        m = MAPPING_RE.match(line)
+        if m:
+            name = m.group(2)
+            counts = int(m.group(1), 16) == 0 and name.endswith(" (deleted)") and not name.startswith("/SYSV")
+        elif counts and line.startswith("Pss:"):
+            pss = int(line.split()[1])
+        elif counts and line.startswith("Anonymous:"):
+            total += max(0, pss - int(line.split()[1])) * 1024
+    return total
+
+
+def proc_size(proc_root, p):
+    """Bytes the end of one process frees: its anonymous memory and shared memory without a file."""
+    base = f"{proc_root}/{p.pid}"
+    s = status_fields(slurp(f"{base}/smaps_rollup").partition("\n")[2])
+    size, shmem = int(s["Pss_Anon"][0]) * 1024, int(s["Pss_Shmem"][0]) * 1024
+    if shmem >= MIB:
+        size += min(shmem, deleted_shmem(slurp(f"{base}/smaps")))
+    if stat_start_rss(slurp(f"{base}/stat"))[0] != p.start:
+        raise ProcessLookupError(p.pid)
+    return size
+
+
+def program_name(proc_root, unit):
+    """Short name of a unit: its program, and the script when an interpreter runs one."""
+    name = command_name(proc_root, unit.root, unit.program)
+    if name in WRAPPERS and unit.procs:
+        largest = max(unit.procs, key=lambda p: (p.est, -p.pid))
+        name = command_name(proc_root, largest.pid, largest.comm)
+    if unit.kind == "container":
+        return f"container {unit.key.split(':')[1][:12]} ({name})"
+    if unit.kind == "service":
+        return f"{os.path.basename(unit.key)} ({name})"
+    return name
+
+
+def command_name(proc_root, pid, comm):
+    try:
+        args = [a for a in slurp(f"{proc_root}/{pid}/cmdline").split("\0") if a]
+    except OSError:
+        args = []
+    name = os.path.basename(args[0].split(" ")[0]) if args else comm
+    if INTERPRETER_RE.fullmatch(name):
+        rest = args[1:]
+        if rest[:1] == ["-m"] and len(rest) > 1:
+            name += f" -m {rest[1]}"
+        else:
+            script = next((a for a in rest if not a.startswith("-")), None)
+            if script is not None and "-c" not in rest[: rest.index(script)]:
+                name += f" {os.path.basename(script)}"
+    return "".join(c if c.isprintable() else "?" for c in name)[:80]
+
+
+# ---- decisions ----
+
+
+def view_of(reading, low, files, jobs, claims, gone, cfg):
+    """View of one reading with these claims counted and the programs in gone, {login: bytes}, taken out."""
+    claimed, held, totals, loans, above, unused = {}, 0, {}, {}, {}, 0
+    for c in claims:
+        claimed[c.user] = claimed.get(c.user, 0) + c.size
+    for u in set(reading.slices) | set(jobs) | set(claimed):
+        mem, size = reading.slices.get(u, Mem(0, 0, 0, 0)), claimed.get(u, 0)
+        own = held_of(mem, gone.get(u, 0))
+        held += own
+        totals[u] = own + jobs.get(u, 0)
+        above[u] = max(0, totals[u] - size)
+        work = max(0, mem.core - gone.get(u, 0)) + jobs.get(u, 0)
+        loans[u] = max(0, work - min(files.get(u, 0), mem.shmem) - max(cfg.share, size))
+        unused += max(0, size - totals[u])
+    held += reading.rest
+    room = reading.cap - cfg.margin - held - unused
+    return View(
+        reading.cap,
+        low,
+        reading.current,
+        held,
+        totals,
+        loans,
+        above,
+        unused,
+        max(0, room),
+        max(0, room + sum(loans.values())),
+    )
+
+
+def shortage(view, cfg):
+    """Bytes missing to hold what is held and what the claims keep free."""
+    return view.held + view.unused + cfg.margin - view.cap
+
+
+def admission(claim, view_with, claims, cfg):
+    """(admitted, reason, largest size that works in whole GB) for a claim seen for the first time."""
+    others = [c for c in claims if c is not claim and c.state in ("waiting", "active")]
+    mine = sum(c.size for c in others if c.user == claim.user)
+    total = sum(c.size for c in others)
+    before = view_with(others)
+    pool = before.low - cfg.margin
+
+    def refusal(size):
+        if mine + size > cfg.claim_max:
+            return "over the limit per user"
+        if total + size > pool:
+            return "all claims together exceed the pool"
+        if mine + size > cfg.small and total + size + cfg.free > pool:
+            return f"large claims leave {cfg.free // GIB} GB for the small ones"
+        after = view_with([*others, replace(claim, size=size)])
+        if (
+            mine + size > cfg.share
+            and after.unused > before.unused
+            and shortage(after, cfg) > sum(after.loans.values())
+        ):
+            return "more than is claimable now"
+        return None
+
+    largest = next((n for n in range(cfg.claim_max // GIB, 0, -1) if refusal(n * GIB) is None), 0)
+    why = refusal(claim.size)
+    if why is None:
+        kind = next((k for k, n in (("share", cfg.share), ("small", cfg.small)) if mine + claim.size <= n), "large")
+    return why is None, why or kind, largest
+
+
+def plan_stops(units, loans, above, target, most=None):
+    """([Unit], bytes) to stop for target: from the largest loan the smallest unit that covers it, else the largest.
+
+    Units in dibs scopes come after all others of their user. above is what each user holds over their claims,
+    the most that stopping their work frees for others.
+    """
+    queues = {}
+    for u in units:
+        if weight(u) > 0:
+            queues.setdefault(u.user, []).append(u)
+
+    def freed(picks):
+        sizes = {}
+        for u in picks:
+            sizes[u.user] = sizes.get(u.user, 0) + weight(u)
+        return sum(min(n, above.get(u, 0)) for u, n in sizes.items())
+
+    left, picks = dict(loans), []
+    while freed(picks) < target and (most is None or len(picks) < most):
+        over = [(loan, u) for u, loan in left.items() if loan > 0 and queues.get(u)]
+        if not over:
+            break
+        queue = queues[max(over)[1]]
+        queue.sort(key=lambda u: (u.own_scope, weight(u), u.key))
+        open_ones = [u for u in queue if u.own_scope == queue[0].own_scope]
+        unit = next((u for u in open_ones if freed([*picks, u]) >= target), open_ones[-1])
+        queue.remove(unit)
+        picks.append(unit)
+        left[unit.user] = max(0, left[unit.user] - weight(unit))
+    if freed(picks) >= target:
+        for unit in reversed(list(picks)):
+            rest = [u for u in picks if u is not unit]
+            if freed(rest) >= target:
+                picks = rest
+    return picks, freed(picks)
+
+
+def weight(unit):
+    return unit.est if unit.size is None else unit.size
+
+
+# ---- keeping and writing ----
+
+
+def write_json(path, doc, mode):
+    """Atomic write: tmp file and rename."""
+    tmp = f"{path}.tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600), "w") as f:
+        json.dump(doc, f)
+        os.fchmod(f.fileno(), mode)
+    os.replace(tmp, path)
+
+
+def new_persist(boot):
+    return {
+        "version": PERSIST_VERSION,
+        "boot": boot,
+        "claims": [],
+        "gone": [],
+        "fit_loans": None,
+        "stops": [],
+    }
+
+
+def load_persist(path, boot):
+    """(kept state with Claim objects, why it starts fresh or None)."""
+    fresh = new_persist(boot)
+    try:
+        doc = json.loads(slurp(path))
+        if doc["version"] != PERSIST_VERSION:
+            return fresh, "another version"
+        if doc["boot"] != boot:
+            return dict(fresh, stops=doc["stops"]), "the box rebooted"
+        doc["claims"] = [Claim(**c) for c in doc["claims"]]
+        if any(set(g) != {"claim", "unit", "user", "job", "procs"} for g in doc["gone"]):
+            raise ValueError("gone")
+        return {k: doc[k] for k in fresh}, None
+    except FileNotFoundError:
+        return fresh, "no kept state"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        return fresh, f"unreadable: {type(e).__name__} {e}"
+
+
+def mib(n):
+    return int(n // MIB)
+
+
+def gb(n):
+    return f"{n / GIB:.1f}"
+
+
+def stamp(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(t))
+
+
+class Watcher:
+    """The loop: reads RAM and queue, decides about claims, logs and publishes."""
+
+    def __init__(self, a, cfg):
+        self.a, self.cfg = a, cfg
+        self.reader = Reader()
+        self.caps = collections.deque()
+        self.files, self.mounts = {}, []
+        self.rows, self.good_queue, self.jobs = [], None, {}
+        self.next = dict.fromkeys(("queue", "files", "status", "state", "save", "sample"), 0.0)
+        self.scan_doc = None
+        self.defend = {"next": 0.0, "pause": 0.0, "told": False}
+        self.holds = set()
+        self.changed = False
+        self.extra = []
+        self.counted = []
+        self.view = None
+        boot = slurp("/proc/sys/kernel/random/boot_id").strip()
+        self.keep = new_persist(boot)
+        self.log_file = None
+        self.cpu = None
+        self.cpus = collections.deque()
+        if a.out:
+            self.keep, fresh = load_persist(self.persist_path, boot)
+            self.log_file = open(os.path.join(a.out, "decisions.jsonl"), "a", buffering=1)
+            self.usage_file = open(os.path.join(a.out, "usage.jsonl"), "a", buffering=1)
+            self.event("start", kept_claims=len(self.keep["claims"]), fresh=fresh, settings=self.settings_doc())
+
+    @property
+    def persist_path(self):
+        return os.path.join(self.a.out, "persist.json")
+
+    @property
+    def claims(self):
+        return self.keep["claims"]
+
+    def settings_doc(self):
+        c = self.cfg
+        return {
+            "share": mib(c.share),
+            "margin": mib(c.margin),
+            "claim_max": mib(c.claim_max),
+            "small": mib(c.small),
+            "free": mib(c.free),
+            "wait_s": c.wait_s,
+        }
+
+    def event(self, what, **inputs):
+        """One line per decision: JSON in decisions.jsonl, the same as text on stdout."""
+        now = time.time()
+        if self.log_file:
+            self.log_file.write(json.dumps({"time": stamp(now), "ts": round(now, 1), "event": what, **inputs}) + "\n")
+            self.changed = True
+        if not self.a.dry_run:
+            log.info("%s %s", what, " ".join(f"{k}={json.dumps(v)}" for k, v in inputs.items()))
+
+    def hold(self, why, on):
+        """Log a reason to decide nothing once when it comes and once when it goes."""
+        if on and why not in self.holds:
+            self.holds.add(why)
+            self.event("hold", why=why)
+        elif not on and why in self.holds:
+            self.holds.discard(why)
+            self.event("hold over", why=why)
+
+    def due(self, what, mono, every):
+        if mono < self.next[what]:
+            return False
+        self.next[what] = mono + every
+        return True
+
+    def inputs(self):
+        """The numbers behind a decision, in MiB."""
+        v = self.view
+        return {
+            "cap": mib(v.cap),
+            "low_cap": mib(v.low),
+            "current": mib(v.current),
+            "held": mib(v.held),
+            "unused": mib(v.unused),
+            "margin": mib(self.cfg.margin),
+            "loans": {u: mib(n) for u, n in sorted(v.loans.items(), key=lambda x: -x[1]) if n >= MIB},
+            "short": mib(shortage(v, self.cfg)),
+        }
+
+    # reading
+
+    def read_queue(self, mono):
+        try:
+            r = subprocess.run(["squeue", "--json", "-a"], capture_output=True, text=True, timeout=5, check=True)
+            self.rows, self.good_queue = parse_squeue(r.stdout), mono
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as e:
+            log.warning("squeue: %s", e)
+            self.next["queue"] = mono + 2 * self.a.queue_every
+
+    def read_files(self):
+        """Refresh the RAM each user holds in files on tmpfs."""
+        ranges, out = subuid_ranges(), {}
+        host = parse_mounts(slurp(f"{self.a.proc_root}/self/mountinfo"))
+        temp = {m.path: m for m in host if m.kind == "tmpfs" and m.root == "/"}
+        shared = [p for p in SHARED_DIRS if p in temp]
+        for path, found in zip(shared, self.reader.each(lambda p: walk_files(p, ranges), shared, WALK_DEADLINE_S + 2)):
+            if isinstance(found, Exception):
+                log.warning("cannot count the files in %s: %s", path, found)
+                continue
+            for u, n in found.items():
+                out[u] = out.get(u, 0) + n
+        own = [(login_name(int(m.group(1))), p) for p in temp if (m := re.fullmatch(r"/run/user/([0-9]+)", p))]
+        own += [(user, f"{self.a.proc_root}/{pid}/root{path}") for user, pid, path in self.mounts]
+        for (user, _), n in zip(own, self.reader.each(used_bytes, [p for _, p in own], deadline=WALK_DEADLINE_S)):
+            if user is not None and not isinstance(n, Exception):
+                out[user] = out.get(user, 0) + n
+        self.files = out
+
+    def find_mounts(self, procs_by_user):
+        """Remember the tmpfs mounts that exist only inside a container, one process each."""
+        host = {m.dev for m in parse_mounts(slurp(f"{self.a.proc_root}/self/mountinfo"))}
+        one = {}
+        for user, procs in procs_by_user.items():
+            for p in procs:
+                box = container_of(p.cgroup)
+                if box:
+                    one.setdefault(box, (user, p.pid))
+        texts = self.reader.each(
+            lambda x: slurp(f"{self.a.proc_root}/{x[1]}/mountinfo"), one.values(), deadline=WALK_DEADLINE_S
+        )
+        seen, mounts = set(), []
+        for (user, pid), text in zip(one.values(), texts):
+            if isinstance(text, Exception):
+                continue
+            for m in parse_mounts(text):
+                if m.kind == "tmpfs" and m.root == "/" and m.dev not in host and m.dev not in seen:
+                    seen.add(m.dev)
+                    mounts.append((user, pid, m.path))
+        self.mounts = mounts
+
+    def scan(self, users):
+        """[Unit] of these users, the SIZED_UNITS largest measured, the others estimated."""
+        began = time.monotonic()
+        programs = Programs()
+        top = os.path.join(self.a.cgroup_root, self.a.slice)
+        units, by_user, pids = [], {}, []
+        for name in os.listdir(top):
+            m = SLICE_RE.fullmatch(name)
+            user = login_name(int(m.group(1))) if m else None
+            if user not in users:
+                continue
+            pids += [(user, *x) for x in slice_pids(os.path.join(top, name))]
+        found = self.reader.each(
+            lambda x: read_proc(self.a.proc_root, x[1], x[2], programs), pids, deadline=SCAN_DEADLINE_S
+        )
+        for (user, _, _), p in zip(pids, found):
+            if isinstance(p, Proc):
+                by_user.setdefault(user, []).append(p)
+        for user, procs in by_user.items():
+            units += group_units(user, procs)
+        hung = sum(isinstance(p, TimeoutError) for p in found)
+        gone = {(p, start) for g in self.keep["gone"] for p, start, _, _ in g["procs"]}
+        for u in units:
+            u.procs = [p for p in u.procs if (p.pid, p.start) not in gone]
+            u.est = sum(p.est for p in u.procs)
+        units = [u for u in units if u.procs]
+        units.sort(key=lambda u: (-u.est, u.key))
+        planned_jobs = {g["job"] for g in self.keep["gone"]}
+        for r in self.loan_jobs():
+            if r.user in users and r.id not in planned_jobs and self.jobs.get(r.id):
+                n = self.jobs[r.id]
+                units.append(Unit(f"job:{r.id}", "job", r.user, 0, est=n, size=n, program=f"Slurm job {r.id}"))
+        self.measure([u for u in units if u.kind != "job"][:SIZED_UNITS])
+        self.find_mounts(by_user)
+        self.read_files()
+        self.scan_doc = {
+            "processes": sum(len(p) for p in by_user.values()),
+            "units": len(units),
+            "hung": hung,
+            "ms": round((time.monotonic() - began) * 1000),
+        }
+        return units
+
+    def measure(self, units):
+        """Fill size and name of units from smaps, members below 1 MiB from their resident size."""
+        big = [(u, p) for u in units for p in u.procs if p.est >= MIB]
+        sizes = self.reader.each(lambda x: proc_size(self.a.proc_root, x[1]), big, deadline=SCAN_DEADLINE_S)
+        for u in units:
+            u.sizes = {p.pid: p.est for p in u.procs if p.est < MIB}
+        for (u, p), n in zip(big, sizes):
+            if isinstance(n, PermissionError):
+                u.exact, n = False, p.est
+            elif isinstance(n, Exception):
+                u.exact, n = u.exact and not isinstance(n, TimeoutError), 0
+            u.sizes[p.pid] = n
+        names = self.reader.each(lambda u: program_name(self.a.proc_root, u), units, deadline=WALK_DEADLINE_S)
+        for u, name in zip(units, names):
+            u.size = sum(u.sizes.values())
+            if not isinstance(name, Exception):
+                u.program = name
+
+    # accounting
+
+    def loan_jobs(self):
+        """Running commons jobs that are neither a claim nor a booking."""
+        return [r for r in self.rows if r.part == "commons" and r.mem is None and r.gpu is None]
+
+    def counted_jobs(self):
+        """Running commons jobs whose memory counts for their owner: all but claims of GPU memory alone."""
+        return [r for r in self.rows if r.part == "commons" and (r.mem is not None or r.gpu is None)]
+
+    def job_totals(self):
+        """{login: bytes in counted jobs}."""
+        out = {}
+        for r in self.counted_jobs():
+            out[r.user] = out.get(r.user, 0) + self.jobs.get(r.id, 0)
+        return out
+
+    def gone_now(self):
+        """({login: bytes in programs}, {login: bytes in jobs}) of planned stops that still run."""
+        procs, jobs, kept = {}, {}, []
+        running = {r.id for r in self.rows}
+        for g in self.keep["gone"]:
+            if g["job"] is not None:
+                if g["job"] not in running:
+                    continue
+                jobs[g["user"]] = jobs.get(g["user"], 0) + self.jobs.get(g["job"], 0)
+            else:
+                alive = []
+                for pid, start, size, rss in g["procs"]:
+                    try:
+                        s, now = stat_start_rss(slurp(f"{self.a.proc_root}/{pid}/stat"))
+                    except (OSError, IndexError, ValueError):
+                        continue
+                    if s == start:
+                        alive.append([pid, start, size, rss])
+                        procs[g["user"]] = procs.get(g["user"], 0) + int(size * now / max(rss, PAGE))
+                if not alive:
+                    continue
+                g["procs"] = alive
+            kept.append(g)
+        if len(kept) != len(self.keep["gone"]):
+            self.changed = True
+        self.keep["gone"] = kept
+        return procs, jobs
+
+    def look(self, reading, now, mono):
+        """Set self.view from one reading."""
+        self.caps.append((mono, reading.cap))
+        while self.caps[0][0] < mono - CAP_WINDOW_S:
+            self.caps.popleft()
+        self.reading = reading
+        self.gone, self.gone_jobs = self.reader.call(self.gone_now)
+        self.refresh()
+
+    def view_with(self, claims):
+        """View of the last reading with these claims counted."""
+        r, gone, jobs = self.reading, self.gone, self.job_totals()
+        for u, n in self.gone_jobs.items():
+            jobs[u] = max(0, jobs.get(u, 0) - n)
+        r = r._replace(cap=r.cap + sum(self.gone_jobs.values()), current=r.current - sum(gone.values()))
+        return view_of(r, min(cap for _, cap in self.caps), self.files, jobs, claims, gone, self.cfg)
+
+    def refresh(self):
+        """Rebuild the view and the use of every claim after a claim or a planned stop changed."""
+        active = [c for c in self.claims if c.state == "active"]
+        self.view = self.view_with(active + self.counted)
+        left = dict(self.view.totals)
+        for c in sorted(active, key=lambda c: (c.first, c.id)):
+            c.used = min(c.size, left.get(c.user, 0))
+            left[c.user] = left.get(c.user, 0) - c.used
+            c.peak = max(c.peak, c.used)
+
+    def count(self, claims):
+        """Rebuild the view with these waiting claims counted beside the active ones."""
+        self.counted = list(claims)
+        self.refresh()
+
+    def shift_fit(self, before):
+        """Move the remembered loans by what a claim that started or ended changed about them."""
+        if self.keep["fit_loans"] is not None:
+            self.keep["fit_loans"] = max(0, self.keep["fit_loans"] + sum(self.view.loans.values()) - before)
+
+    # claims
+
+    def sync_claims(self, now):
+        """Drop claims whose job ended and pick up new ones, oldest first."""
+        rows = {r.id: r for r in self.rows + self.extra if r.part == "commons" and r.mem is not None}
+        for c in [c for c in self.claims if c.id not in rows]:
+            self.claims.remove(c)
+            back = [g for g in self.keep["gone"] if g["claim"] == c.id]
+            self.keep["gone"] = [g for g in self.keep["gone"] if g["claim"] != c.id]
+            self.event(
+                "end",
+                claim=c.id,
+                user=c.user,
+                size=mib(c.size),
+                state=c.state,
+                peak=mib(c.peak),
+                average=mib(c.sampled // c.samples) if c.samples else None,
+                idle_share=round(c.idle / c.samples, 2) if c.samples else None,
+                samples=c.samples,
+                would_end_idle=c.would_end,
+                after_s=round(now - c.first),
+                stops_released=len(back),
+            )
+        known = {c.id: c for c in self.claims}
+        for r in rows.values():
+            if r.id in known:
+                known[r.id].end = r.end
+        return sorted((r for r in rows.values() if r.id not in known), key=lambda r: (r.start or now, r.id))
+
+    def admit(self, row, now):
+        size = row.mem * GIB
+        c = Claim(row.id, row.user, size, row.gpu, first=now, start=row.start, end=row.end)
+        try:
+            regular = login_name(pwd.getpwnam(row.user).pw_uid) is not None
+        except KeyError:
+            regular = row.user in self.reading.slices
+        ok, reason, largest = (
+            admission(c, self.view_with, self.claims, self.cfg) if regular else (False, "not a user account", 0)
+        )
+        c.state, c.reason = "waiting" if ok else "refused", reason
+        self.claims.append(c)
+        others = [x for x in self.claims if x.state == "waiting" and x is not c]
+        self.count(others)
+        before = self.view.unused
+        self.count([*others, c])
+        self.event(
+            "admit" if ok else "refuse",
+            claim=c.id,
+            user=c.user,
+            size=mib(size),
+            gpu_gb=c.gpu,
+            why=reason,
+            largest_gb=largest,
+            claims=mib(sum(x.size for x in self.claims if x.state != "refused")),
+            holds=mib(self.view.totals[c.user]),
+            left_for_new=mib(self.view.unused - before),
+            **self.inputs(),
+        )
+        self.count([])
+
+    def stop_for(self, target, claim, why):
+        """Plan one round of stops for target bytes and count them as gone, False when nobody is stopped."""
+        loans = {u: n for u, n in self.view.loans.items() if n > 0}
+        about = {"claim": claim.id, "user": claim.user, "size": mib(claim.size), "why": why, "target": mib(target)}
+        if sum(loans.values()) < target:
+            self.event("uncovered", **about, by="loans", **self.inputs())
+            return False
+        units = self.scan(set(loans))
+        self.refresh()
+        loans = {u: n for u, n in self.view.loans.items() if n > 0}
+        above = self.view.above
+        for _ in range(SIZING_ROUNDS):
+            picks, freed = plan_stops(units, loans, above, target, ROUND_UNITS)
+            unsized = [u for u in picks if u.size is None]
+            if not unsized:
+                break
+            self.measure(unsized)
+        else:
+            picks, freed = plan_stops([u for u in units if u.size is not None], loans, above, target, ROUND_UNITS)
+        _, reach = plan_stops(units, loans, above, target)
+        if sum(loans.values()) < target or reach < target or not picks:
+            self.event("uncovered", **about, by="programs", reach=mib(reach), scan=self.scan_doc, **self.inputs())
+            return False
+        docs = []
+        for u in picks:
+            held = self.view.loans[u.user]
+            docs.append(
+                {
+                    "user": u.user,
+                    "program": u.program,
+                    "kind": u.kind,
+                    "root": u.root,
+                    "processes": len(u.procs),
+                    "size": mib(u.size),
+                    "exact": u.exact,
+                    "under": u.under,
+                    "own_scope": u.own_scope,
+                    "loan": mib(held),
+                }
+            )
+            self.keep["stops"].insert(
+                0,
+                {
+                    "ts": time.time(),
+                    "user": u.user,
+                    "program": u.program,
+                    "size_mib": mib(u.size),
+                    "claim": claim.id,
+                    "claimant": claim.user,
+                    "claim_mib": mib(claim.size),
+                    "held_mib": mib(held_of(self.reading.slices.get(u.user, Mem(0, 0, 0, 0)))),
+                    "loan_mib": mib(held),
+                    "result": "planned",
+                },
+            )
+            job = int(u.key.split(":")[1]) if u.kind == "job" else None
+            self.keep["gone"].append(
+                {
+                    "claim": claim.id,
+                    "unit": u.key,
+                    "user": u.user,
+                    "job": job,
+                    "procs": [[p.pid, p.start, u.sizes.get(p.pid, 0), p.rss] for p in u.procs],
+                }
+            )
+        self.event("stop", **about, frees=mib(freed), stops=docs, scan=self.scan_doc, **self.inputs())
+        self.gone, self.gone_jobs = self.reader.call(self.gone_now)
+        self.refresh()
+        return True
+
+    def defend_active(self, mono):
+        """Plan stops for active claims that are short, up to what loans grew since everything fit."""
+        active = [c for c in self.claims if c.state == "active"]
+        loans = sum(self.view.loans.values())
+        short = shortage(self.view, self.cfg)
+        for c in active:
+            c.short = 0
+        if short <= 0 or not active:
+            self.keep["fit_loans"] = loans
+            self.defend = {"next": 0.0, "pause": 0.0, "told": False}
+            return
+        if not self.view.unused:
+            return
+        left = short
+        for c in reversed(active):
+            c.short = min(left, max(0, c.size - c.used))
+            left -= c.short
+        if mono < self.defend["next"]:
+            return
+        fit = self.keep["fit_loans"]
+        grown = max(0, loans - fit) if fit is not None else 0
+        if grown <= 0:
+            if not self.defend["told"]:
+                self.event(
+                    "leave", why="the cap fell or files grew, loans did not", fit_loans=mib(fit or 0), **self.inputs()
+                )
+                self.defend["told"] = True
+            return
+        self.defend["pause"] = min(PAUSE_MAX_S, max(PAUSE_MIN_S, self.defend["pause"] * 2))
+        self.defend["next"] = mono + self.defend["pause"]
+        self.stop_for(min(short, grown), active[-1], f"loans grew by {mib(grown)} MiB")
+
+    def start_waiting(self, now):
+        """Take waiting claims in order, each counted with the ones before it that fit."""
+        fitting = []
+        for c in sorted((c for c in self.claims if c.state == "waiting"), key=lambda c: (c.first, c.id)):
+            self.count(fitting)
+            unused, loans = self.view.unused, sum(self.view.loans.values())
+            self.count([*fitting, c])
+            if now >= c.first + self.cfg.wait_s:
+                c.state, c.reason = "expired", f"not started in {self.cfg.wait_s} s"
+                self.event("expire", claim=c.id, user=c.user, size=mib(c.size), **self.inputs())
+                continue
+            short = shortage(self.view, self.cfg) if self.view.unused > unused else 0
+            if short > 0:
+                c.fits = 0
+                if now >= c.next:
+                    c.pause = min(PAUSE_MAX_S, max(PAUSE_MIN_S, c.pause * 2))
+                    c.next = now + c.pause
+                    self.stop_for(short, c, "start")
+                    short = shortage(self.view, self.cfg)
+            c.short = max(0, short)
+            if short > 0:
+                continue
+            c.fits += 1
+            if c.fits < FITS:
+                fitting.append(c)
+                continue
+            c.state = "active"
+            self.count(fitting)
+            c.at_start = c.used
+            self.shift_fit(loans)
+            self.event(
+                "activate",
+                claim=c.id,
+                user=c.user,
+                size=mib(c.size),
+                waited_s=round(now - c.first),
+                cache_to_take_back=mib(max(0, self.view.unused - (self.view.cap - self.view.current))),
+                used=mib(c.used),
+                **self.inputs(),
+            )
+        self.count([])
+
+    def note_idle(self, now):
+        """Log once per rule when a claim of RAM alone would have ended for lack of use.
+
+        held is all its owner holds against the claim, growth what came since the start against what was left then.
+        """
+        for c in self.claims:
+            if c.state != "active" or c.gpu is not None:
+                continue
+            idle = {
+                "held": c.used < IDLE_BELOW * c.size,
+                "growth": c.used - c.at_start < IDLE_BELOW * (c.size - c.at_start),
+            }
+            for rule, quiet in idle.items():
+                if not quiet:
+                    c.quiet.pop(rule, None)
+                elif now - c.quiet.setdefault(rule, now) >= IDLE_END_S and rule not in c.would_end:
+                    c.would_end.append(rule)
+                    self.event(
+                        "would end idle",
+                        rule=rule,
+                        claim=c.id,
+                        user=c.user,
+                        size=mib(c.size),
+                        used=mib(c.used),
+                        at_start=mib(c.at_start),
+                        after_s=round(now - c.first),
+                    )
+
+    # one round
+
+    def step(self, now, mono):
+        """One reading and its decisions, False when the box could not be read."""
+        if self.due("queue", mono, self.a.queue_every):
+            self.read_queue(mono)
+        try:
+            wanted = [r.id for r in self.counted_jobs()]
+            self.jobs = self.reader.call(job_memory, self.a.cgroup_root, wanted)
+            reading = self.reader.call(
+                read_memory, self.a.cgroup_root, self.a.proc_root, self.a.slice, self.a.headroom_unit
+            )
+        except (OSError, ValueError, KeyError, StopIteration) as e:
+            self.hold("memory unreadable", True)
+            log.debug("memory: %s", e)
+            return False
+        self.hold("memory unreadable", False)
+        if self.due("files", mono, FILES_EVERY_S):
+            self.read_files()
+        self.look(reading, now, mono)
+        self.hold("os-headroom is not running", not reading.guarded)
+        age = float("inf") if self.good_queue is None else mono - self.good_queue
+        self.hold("the queue is stale", age > STALE_S)
+        if self.good_queue == mono or self.extra:
+            count, loans = len(self.claims), sum(self.view.loans.values())
+            new = self.sync_claims(now)
+            self.gone, self.gone_jobs = self.reader.call(self.gone_now)
+            self.refresh()
+            if len(self.claims) < count:
+                self.shift_fit(loans)
+            for row in new:
+                self.admit(row, now)
+        if reading.guarded and age <= STALE_S + DEFEND_S:
+            self.defend_active(mono)
+        if reading.guarded and age <= STALE_S:
+            self.start_waiting(now)
+        self.note_idle(now)
+        return True
+
+    def overview(self):
+        """Log every user and the largest programs once, for the proof of the numbers."""
+        units = self.scan(set(self.reading.slices))
+        self.refresh()
+        self.event(
+            "overview",
+            users={
+                u: {
+                    "held": mib(held_of(m)),
+                    "core": mib(m.core),
+                    "current": mib(m.current),
+                    "files": self.files_of(u),
+                    "loan": mib(self.view.loans.get(u, 0)),
+                }
+                for u, m in self.reading.slices.items()
+            },
+            rest=mib(self.reading.rest),
+            programs=[self.unit_doc(u) for u in units if u.size is not None],
+            scan=self.scan_doc,
+            **self.inputs(),
+        )
+        return units
+
+    def files_of(self, user):
+        mem = self.reading.slices.get(user)
+        return mib(min(self.files.get(user, 0), mem.shmem)) if mem else 0
+
+    @staticmethod
+    def unit_doc(u):
+        return {
+            "user": u.user,
+            "program": u.program,
+            "kind": u.kind,
+            "root": u.root,
+            "processes": len(u.procs),
+            "size": mib(u.size),
+            "resident": mib(u.est),
+            "exact": u.exact,
+            "under": u.under,
+        }
+
+    def status(self):
+        own, kids = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
+        self.event(
+            "status",
+            cpu_s=round(own.ru_utime + own.ru_stime, 1),
+            squeue_cpu_s=round(kids.ru_utime + kids.ru_stime, 1),
+            peak_rss=own.ru_maxrss // 1024,
+            claims={s: sum(c.state == s for c in self.claims) for s in ("waiting", "active", "refused", "expired")},
+            **self.inputs(),
+        )
+
+    def sample(self, now, mono):
+        """Append one line per minute: use of every active claim, cores since the last line, and what everyone holds."""
+        claims = []
+        for c in self.claims:
+            if c.state == "active":
+                c.samples += 1
+                c.sampled += c.used
+                c.idle += c.used < IDLE_BELOW * c.size
+                claims.append({"claim": c.id, "user": c.user, "claimed": mib(c.size), "used": mib(c.used)})
+        cpu, last = self.reader.call(read_cpu, self.a.cgroup_root, self.a.slice), self.cpu
+        self.cpu = (mono, cpu)
+        cores = {}
+        if last is not None:
+            cores = {
+                u: round(max(0, n - last[1][u]) / 1e6 / (mono - last[0]), 3) for u, n in cpu.items() if u in last[1]
+            }
+        self.usage_file.write(
+            json.dumps({"time": stamp(now), "ts": round(now, 1), "claims": claims, "cores": cores, **self.holding()})
+            + "\n"
+        )
+
+    def holding(self):
+        """What the box and every user really hold, in MiB. core leaves out the file cache that held protects."""
+        r, jobs = self.reading, self.job_totals()
+        active = [c for c in self.claims if c.state == "active"]
+        v = view_of(r, r.cap, self.files, jobs, active, {}, self.cfg)
+        return {
+            "box": {
+                "cap": mib(r.cap),
+                "margin": mib(self.cfg.margin),
+                "held": mib(v.held),
+                "unused": mib(v.unused),
+                "free": mib(v.free),
+                "rest": mib(r.rest),
+            },
+            "users": {
+                u: {
+                    "held": mib(held_of(m)),
+                    "core": mib(m.core),
+                    "files": self.files_of(u),
+                    "jobs": mib(jobs.get(u, 0)),
+                    "claims": mib(sum(c.size for c in active if c.user == u)),
+                }
+                for u, m in sorted(r.slices.items())
+            },
+        }
+
+    def cpu_now(self, mono):
+        """The CPU block over the last CPU_WINDOW_S, None right after the start or when it cannot be read."""
+        try:
+            users = self.reader.call(read_cpu, self.a.cgroup_root, self.a.slice)
+            busy = self.reader.call(read_busy, self.a.proc_root)
+            pool = self.reader.call(read_pool, self.a.cgroup_root, self.a.slice)
+        except (OSError, ValueError, IndexError) as e:
+            log.warning("cannot read the CPU use: %s", e)
+            return None
+        self.cpus.append((mono, users, *busy))
+        while len(self.cpus) > 2 and self.cpus[1][0] <= mono - CPU_WINDOW_S:
+            self.cpus.popleft()
+        return cpu_block(self.cpus[0], self.cpus[-1], pool) if self.cpus[-1][0] > self.cpus[0][0] else None
+
+    def state_doc(self, now, mono):
+        """The state of docs/hooks.md, with what users really hold and use."""
+        cpu = self.cpu_now(mono)
+        r, cfg = self.reading, self.cfg
+        active = [c for c in self.claims if c.state == "active"]
+        v = view_of(r, r.cap, self.files, self.job_totals(), active, {}, cfg)
+        shown = [c for c in self.claims if c.state in ("waiting", "active")]
+        users = {}
+        for u in sorted(set(r.slices) | {c.user for c in shown}):
+            mine = [c for c in shown if c.user == u and c.state == "active"]
+            users[u] = {
+                "held_mib": mib(held_of(r.slices[u])) if u in r.slices else 0,
+                "used_mib": mib(sum(c.used for c in mine)),
+                "claims_mib": mib(sum(c.size for c in mine)),
+                "loan_mib": mib(v.loans.get(u, 0)),
+                "files_mib": self.files_of(u),
+            }
+        return {
+            "ts": now,
+            **({"cpu": cpu} if cpu else {}),
+            "ram": {
+                "mode": "log",
+                "total_mib": mib(r.total),
+                "cap_mib": mib(r.cap),
+                "margin_mib": mib(cfg.margin),
+                "share_mib": mib(cfg.share),
+                "held_mib": mib(v.held),
+                "unused_mib": mib(v.unused),
+                "free_mib": mib(v.free),
+                "loans_mib": mib(sum(v.loans.values())),
+                "claimable_mib": mib(v.claimable),
+                "users": users,
+                "claims": [
+                    {
+                        "id": c.id,
+                        "user": c.user,
+                        "state": "trial" if c.state == "active" else "waiting",
+                        "size_mib": mib(c.size),
+                        "used_mib": mib(c.used),
+                        "gpu_mib": None if c.gpu is None else c.gpu * 1024,
+                        "short_mib": mib(c.short) if c.state == "waiting" else 0,
+                        "start": c.start if c.start is not None else c.first,
+                        "end": c.end,
+                        "wait_until": c.first + cfg.wait_s if c.state == "waiting" else None,
+                    }
+                    for c in shown
+                ],
+                "stops": self.keep["stops"],
+            },
+        }
+
+    def publish(self, now, mono):
+        self.keep["stops"] = [s for s in self.keep["stops"] if now - s["ts"] < STOPS_KEEP_S][:STOPS_KEEP]
+        changed, self.changed = self.changed, False
+        try:
+            if self.a.state and (self.due("state", mono, STATE_EVERY_S) or changed):
+                write_json(self.a.state, self.state_doc(now, mono), 0o640)
+            if self.due("save", mono, SAVE_EVERY_S) or changed:
+                write_json(self.persist_path, dict(self.keep, claims=[asdict(c) for c in self.claims]), 0o600)
+        except OSError as e:
+            log.warning("cannot write: %s", e)
+
+
+STOP = threading.Event()
+
+
+def run(w):
+    first = True
+    while not STOP.is_set():
+        began = time.monotonic()
+        try:
+            if w.step(time.time(), began):
+                if first:
+                    w.publish(time.time(), began)
+                    w.overview()
+                    first = False
+                if w.due("sample", began, SAMPLE_EVERY_S):
+                    w.sample(time.time(), began)
+                if w.due("status", began, STATUS_EVERY_S):
+                    w.status()
+                w.publish(time.time(), began)
+        except Exception:
+            log.exception("reading failed")
+        STOP.wait(max(0.0, w.a.interval - (time.monotonic() - began)))
+    if w.view is not None:
+        w.status()
+        w.changed = True
+        w.publish(time.time(), time.monotonic())
+
+
+def table(head, rows):
+    rows = [head] + [[str(c) for c in r] for r in rows]
+    width = [max(len(r[i]) for r in rows) for i in range(len(head))]
+    return "\n".join(
+        "  " + "  ".join(c.ljust(n) if i == 0 else c.rjust(n) for i, (c, n) in enumerate(zip(r, width))) for r in rows
+    )
+
+
+def dry_run(w, user, mem):
+    """One decision on the terminal, nothing written."""
+    events = []
+    w.event = lambda what, **inputs: events.append((what, inputs))
+    if not w.step(time.time(), time.monotonic()):
+        print("The memory of the users could not be read, no decision")
+        return 1
+    units = w.overview()
+    events = events[:-1]
+    v, r = w.view, w.reading
+    print(f"RAM on {socket.gethostname().split('.')[0]}, all numbers in GB, nothing is stopped\n")
+    print(
+        f"  cap {gb(r.cap)}, margin {gb(w.cfg.margin)}, held {gb(v.held)}, set aside for claims {gb(v.unused)}, "
+        f"free {gb(v.free)}, on loan {gb(sum(v.loans.values()))}, claimable now at most {gb(v.claimable)}"
+    )
+    if r.rest >= GIB // 10:
+        print(f"  {gb(r.rest)} of the held RAM belongs to no user slice, mostly files of ended sessions")
+    print()
+    rows = [
+        [u, gb(held_of(m)), gb(m.current), f"{w.files_of(u) / 1024:.1f}", gb(v.loans.get(u, 0))]
+        for u, m in sorted(r.slices.items(), key=lambda x: -held_of(x[1]))
+    ]
+    print(table(["user", "held", "with cache", "in files", "loan"], rows))
+    print("\nLargest programs (~ is an estimate, the exact size needs root)\n")
+    rows = [
+        [u.program, u.user, ("" if u.exact else "~") + gb(u.size), len(u.procs), u.root or "-"]
+        for u in sorted(units, key=lambda u: -weight(u))
+        if u.size is not None
+    ]
+    print(table(["program", "user", "frees", "processes", "first pid"], rows[:SIZED_UNITS]))
+    if user:
+        w.step(time.time(), time.monotonic())
+        w.extra = [Row(0, user, "commons", mem, None, None, time.time(), None)]
+        if w.good_queue is None:
+            print("\nThe queue could not be read, running claims are missing below")
+        w.step(time.time(), time.monotonic())
+        w.step(time.time() + PAUSE_MIN_S, time.monotonic())
+    print()
+    for what, d in events:
+        print(explain(what, d))
+    if not events:
+        print("No RAM claims. Try one with --user LOGIN --mem GB")
+    return 0
+
+
+def explain(what, d):
+    """One event as a sentence or two."""
+
+    def size(k):
+        return f"{d[k] / 1024:.1f}"
+
+    head = f"Claim {d['claim'] or '(trial)'} of {d['user']}, {d['size'] // 1024} GB" if "claim" in d else ""
+    if what == "admit":
+        lines = [f"{head}: admitted, {d['why']}"]
+        if not d["left_for_new"]:
+            lines.append(f"    {d['user']} holds {size('holds')} GB already, so the claim clears nothing for new work")
+        else:
+            lines.append(
+                f"    {d['user']} holds {size('holds')} GB, so {size('left_for_new')} GB of it are left for new work"
+            )
+            lines.append(f"    {size('short')} GB short" if d["short"] > 0 else "    fits without stopping anything")
+        return "\n".join(lines)
+    if what == "refuse":
+        return f"{head}: refused, {d['why']}. Largest size that works: {d['largest_gb']} GB"
+    if what == "stop":
+        lines = [f"{head}: needs {size('target')} GB, would stop {len(d['stops'])} and free {size('frees')} GB"]
+        for s in d["stops"]:
+            lines.append(
+                f"    {s['program']} of {s['user']}, {s['size'] / 1024:.1f} GB in {s['processes']} processes, "
+                f"their loan is {s['loan'] / 1024:.1f} GB"
+            )
+        return "\n".join(lines)
+    if what == "uncovered":
+        return f"{head}: {size('target')} GB short and the {d['by']} do not cover it, nobody is stopped, it waits"
+    if what == "activate":
+        return f"{head}: active, {size('cache_to_take_back')} GB of file cache would be taken back"
+    if what == "hold":
+        return f"No claim starts and nothing is stopped: {d['why']}"
+    return f"{head}: {what}" if head else what
+
+
+def whole(low):
+    def parse(text):
+        v = int(text)
+        if v < low:
+            raise argparse.ArgumentTypeError(f"{text} must be at least {low}")
+        return v
+
+    return parse
+
+
+def parse_args(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Decide which work RAM claims would stop. Only decides and logs, it never stops or changes anything."
+    )
+    mode = ap.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--log", action="store_true", help="keep running, log decisions and use to --out")
+    mode.add_argument("--dry-run", action="store_true", help="print one decision for a person to read and exit")
+    ap.add_argument("--user", help="with --dry-run: login that would claim")
+    ap.add_argument("--mem", type=whole(1), metavar="GB", help="with --dry-run: GB that --user would claim")
+    ap.add_argument("--out", metavar="DIR", help="with --log: folder for decisions.jsonl, usage.jsonl and persist.json")
+    ap.add_argument("--state", metavar="FILE", help="with --log: live state for the dashboard, its ram_state")
+    ap.add_argument("--interval", type=whole(1), default=2, help="seconds between readings of the memory")
+    ap.add_argument("--queue-every", type=whole(1), default=5, help="seconds between readings of the Slurm queue")
+    ap.add_argument("--share-mb", type=whole(0), default=4096, help="RAM each user keeps without a claim")
+    ap.add_argument("--margin-mb", type=whole(0), default=4096, help="part of the cap kept free")
+    ap.add_argument("--claim-max-gb", type=whole(1), default=40, help="most that one user can claim")
+    ap.add_argument("--small-claim-gb", type=whole(0), default=8, help="claims of one user that count as small")
+    ap.add_argument("--free-gb", type=whole(0), default=24, help="RAM that larger claims leave for the small ones")
+    ap.add_argument("--wait-s", type=whole(1), default=600, help="seconds until a claim that does not fit ends")
+    ap.add_argument("--slice", default="user.slice", help="top-level cgroup holding the users")
+    ap.add_argument(
+        "--headroom-unit", default="os-headroom.service", help="unit that moves the cap, empty when there is none"
+    )
+    ap.add_argument("--cgroup-root", default="/sys/fs/cgroup")
+    ap.add_argument("--proc-root", default="/proc")
+    a = ap.parse_args(argv)
+    if a.log and not a.out:
+        ap.error("--log needs --out DIR")
+    if a.dry_run and (a.out or a.state):
+        ap.error("--dry-run writes nothing, leave out --out and --state")
+    if (a.user is None) != (a.mem is None) or (a.user and not a.dry_run):
+        ap.error("--user LOGIN and --mem GB belong together and to --dry-run")
+    return a
+
+
+def main():
+    a = parse_args()
+    logging.basicConfig(
+        level=logging.INFO, format="%(message)s" if a.log else "%(levelname)s %(message)s", stream=sys.stdout
+    )
+    cfg = Settings(
+        a.share_mb * MIB, a.margin_mb * MIB, a.claim_max_gb * GIB, a.small_claim_gb * GIB, a.free_gb * GIB, a.wait_s
+    )
+    if a.dry_run:
+        return dry_run(Watcher(a, cfg), a.user, a.mem)
+    signal.signal(signal.SIGTERM, lambda *_: STOP.set())
+    signal.signal(signal.SIGINT, lambda *_: STOP.set())
+    run(Watcher(a, cfg))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
