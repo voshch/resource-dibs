@@ -21,7 +21,8 @@ ignored.
   are not named `dibs-users` and `dibs-admins`, `admin_users` when a person is admin
   without being in the group, `dashboard_url`, and `disks`. Over Tailscale also
   `tailscale`, `logins` and `admin_tags`.
-- **`submit.conf`:** every key but `cli_name`. None of them has a default.
+- **`submit.conf`:** every key but `cli_name`, `placeholder_node` and `claims_open_max`.
+  The others have no default.
 - **`watchdog.env`:** `--card` once per card. `--notify-command` when people should
   get mail.
 - **`outbox.env`:** the dashboard user, the user groups and the admin group, and
@@ -117,6 +118,8 @@ that names the key. `DIBS_SUBMIT_CONF` names another path.
 | `maintenance` | none, required | Windows file the dashboard writes. Must equal `maintenance` in `dashboard.json` |
 | `host` | none, required | Short name of the box, used in maintenance messages |
 | `cli_name` | `dibs` | Command name in the plugin's messages. Optional, an empty value means `dibs` |
+| `placeholder_node` | none | Slurm node that holds claims and bookings without a command, so they take no CPUs from batch jobs, see [Claims node](operations.md#claims-node). Every other job is kept off it. Without the key all jobs share the real node |
+| `claims_open_max` | `0` | Most claims one person may have open, running and pending together. `0` sets no limit. With a limit, claims take no job arrays |
 
 ## maint.conf
 

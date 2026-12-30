@@ -20,6 +20,7 @@ SLURM = """
 LOG = {}
 slurm = {NO_VAL = 4294967294, NO_VAL64 = 18446744073709551614, INFINITE = 4294967295,
          SUCCESS = 0, ERROR = -1, log_user = function(msg) table.insert(LOG, msg) end}
+slurm.jobs = {}
 PARTS = {commons = {flag_default = 1, default_time = 60}, reserved = {flag_default = 0, default_time = 60}}
 """
 
@@ -294,6 +295,126 @@ def test_privileged_uids_extend_through_a_window(tmp_path):
     assert modify(tmp_path, 300, uid=0, caps=caps) == (0, "")
 
 
+WRAPPED = "#!/bin/sh\\n# This script was created by sbatch --wrap.\\n\\nexec sleep infinity\\n"
+
+
+def nodes(tmp, job, **over):
+    """(required, excluded) nodes the plugin leaves on a submitted job given as Lua fields."""
+    out = lua(
+        plugin(tmp, **over)
+        + SLURM
+        + f"""
+local job = {{time_limit = 60, {job}}}
+assert(slurm_job_submit(job, PARTS, {ME}) == 0, table.concat(LOG, ";"))
+return tostring(job.req_nodes) .. "|" .. tostring(job.exc_nodes)
+"""
+    )
+    return tuple(None if v == "nil" else v for v in out.split("|"))
+
+
+def test_claims_and_bookings_without_a_command_go_to_the_placeholder_node(tmp_path):
+    on = {"placeholder_node": "box1-claims"}
+    claim = 'partition = "commons", comment = "gpu:8"'
+    booking = 'partition = "reserved", tres_per_node = "gres:shard:8"'
+    for held in (claim, booking, 'tres_per_node = "gres/shard:8"'):
+        assert nodes(tmp_path, f'{held}, script = "{WRAPPED}"', **on) == ("box1-claims", None)
+        assert nodes(tmp_path, f'{held}, script = "#!/bin/sh\\npython train.py\\n"', **on) == (None, "box1-claims")
+        assert nodes(tmp_path, held, **on) == (None, "box1-claims")
+
+
+def test_every_other_job_stays_off_the_placeholder_node(tmp_path):
+    on = {"placeholder_node": "box1-claims"}
+    assert nodes(tmp_path, f'partition = "commons", script = "{WRAPPED}"', **on) == (None, "box1-claims")
+    assert nodes(tmp_path, 'partition = "commons", exc_nodes = "box9"', **on) == (None, "box9,box1-claims")
+
+
+def test_without_a_placeholder_node_no_job_is_steered(tmp_path):
+    claim = f'partition = "commons", comment = "gpu:8", script = "{WRAPPED}"'
+    assert nodes(tmp_path, claim) == (None, None)
+    assert nodes(tmp_path, claim, placeholder_node="") == (None, None)
+
+
+def claim_burst(tmp, count, jobs="", uid=ME, job='comment = "gpu:8"', **over):
+    """(accepted, last message) of count submissions in a row, with slurm.jobs fixed to jobs."""
+    out = lua(
+        plugin(tmp, **over)
+        + SLURM
+        + f"""
+slurm.jobs = {{{jobs}}}
+local ok = 0
+for _ = 1, {count} do
+  if slurm_job_submit({{partition = "commons", time_limit = 60, {job}}}, PARTS, {uid}) == 0 then ok = ok + 1 end
+end
+return ok .. "|" .. (LOG[#LOG] or "")
+"""
+    )
+    ok, log = out.split("|")
+    return int(ok), log
+
+
+def open_job(uid=ME, state=1, comment="gpu:4@0", partition="commons", age=600):
+    return (
+        f'{{user_id = {uid}, job_state = {state}, comment = "{comment}", partition = "{partition}", '
+        f"submit_time = {int(time.time()) - age}}}"
+    )
+
+
+def test_open_claims_have_no_limit_by_default(tmp_path):
+    held = ",".join([open_job()] * 40)
+    assert claim_burst(tmp_path, 30, held) == (30, "")
+    assert claim_burst(tmp_path, 30, held, claims_open_max="0") == (30, "")
+
+
+def test_a_claim_over_the_limit_is_refused_with_the_way_out(tmp_path):
+    held = ",".join([open_job(), open_job(state=0)])
+    assert claim_burst(tmp_path, 2, held, claims_open_max="3") == (
+        1,
+        "you have 3 open claims and box1 allows 3 per person, more claims give you no larger share, "
+        "resize one with dibs modify ID --gb GB or end one with dibs cancel ID",
+    )
+
+
+def test_a_burst_counts_before_slurm_lists_it(tmp_path):
+    assert claim_burst(tmp_path, 9, claims_open_max="3")[0] == 3
+
+
+def test_only_open_claims_of_the_same_person_count(tmp_path):
+    others = ",".join(
+        [open_job(uid=OTHER), open_job(state=3), open_job(comment=""), open_job(comment="gpu:4", partition="reserved")]
+    )
+    assert claim_burst(tmp_path, 2, others, claims_open_max="1")[0] == 1
+
+
+def test_the_limit_leaves_batch_jobs_and_privileged_uids_alone(tmp_path):
+    held = open_job()
+    assert claim_burst(tmp_path, 5, held, job='comment = ""', claims_open_max="1")[0] == 5
+    assert claim_burst(tmp_path, 5, held, uid=DASHBOARD, claims_open_max="1")[0] == 5
+
+
+def test_with_a_limit_claims_take_no_arrays(tmp_path):
+    array = 'comment = "gpu:8", array_inx = "1-9"'
+    assert claim_burst(tmp_path, 1, job=array)[0] == 1
+    assert claim_burst(tmp_path, 1, job=array, claims_open_max="3") == (
+        0,
+        "claims take no job arrays, claim each job separately",
+    )
+
+
+def test_a_pending_job_cannot_become_a_claim_over_the_limit(tmp_path):
+    out = lua(
+        plugin(tmp_path, claims_open_max="1")
+        + SLURM
+        + f"""
+slurm.jobs = {{{open_job()}}}
+local rec = {{partition = "commons", comment = "", time_limit = 60, job_state = 0, user_id = {ME}}}
+local rc = slurm_job_modify({{comment = "gpu:4"}}, rec, PARTS, {ME})
+rec.comment = "gpu:8"
+return rc .. "|" .. slurm_job_modify({{comment = "gpu:4"}}, rec, PARTS, {ME}) .. "|" .. LOG[1]
+"""
+    )
+    assert out.startswith("-1|0|you have 1 open claim and")
+
+
 def load_error(tmp, **over):
     """The Lua error raised while loading the plugin with these submit.conf overrides."""
     try:
@@ -335,6 +456,7 @@ def test_malformed_number_names_the_file_and_the_key(tmp_path):
         ("dashboard_uid", "-1"),
         ("claim_max", "3h"),
         ("booking_max", "7-00:00"),
+        ("claims_open_max", "three"),
     ):
         err = load_error(tmp_path, **{key: bad})
         assert str(tmp_path / "submit.conf") in err and key in err and bad in err

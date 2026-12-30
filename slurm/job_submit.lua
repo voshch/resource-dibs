@@ -54,6 +54,10 @@ local CLI = CONFIG["cli_name"] or "dibs"
 if CLI == "" then
   CLI = "dibs"
 end
+local PLACEHOLDER_NODE = CONFIG["placeholder_node"] or ""
+local CLAIMS_OPEN_MAX = CONFIG["claims_open_max"] ~= nil and whole("claims_open_max") or 0
+local ACCEPTED = {}
+local ACCEPTED_S = 60
 local MAINT_MIN_CLAIM = 5
 local MAINT_MARGIN = 120
 local HINT = "use " .. CLI .. " claim for GPU memory now, " .. CLI .. " book to reserve it ahead"
@@ -201,6 +205,10 @@ local function pending(job_rec)
   return job_rec.job_state ~= nil and job_rec.job_state % 256 == 0
 end
 
+local function open_job(job_rec)
+  return job_rec.job_state ~= nil and job_rec.job_state % 256 <= 2
+end
+
 local function claim_gb(comment)
   local c = comment or ""
   return tonumber(string.match(c, "^gpu:(%d+)$") or string.match(c, "^gpu:(%d+)@%d+$"))
@@ -214,6 +222,58 @@ local PLACED = "the dashboard picks the card of a claim, use --comment=gpu:N wit
 
 local function out_of_pool(n)
   return n < 1 or n > POOL
+end
+
+-- slurm.jobs can lag behind the newest submissions, accepted claims count on their own until it lists them
+local function open_claims(uid)
+  local n, listed, fresh = 0, 0, {}
+  for _, t in ipairs(ACCEPTED[uid] or {}) do
+    if t > os.time() - ACCEPTED_S then
+      table.insert(fresh, t)
+    end
+  end
+  ACCEPTED[uid] = fresh
+  for _, job in pairs(slurm.jobs) do
+    if job.user_id == uid and has(job.partition, "commons") and claim_gb(job.comment) ~= nil then
+      if open_job(job) then
+        n = n + 1
+      end
+      if fresh[1] ~= nil and job.submit_time >= fresh[1] then
+        listed = listed + 1
+      end
+    end
+  end
+  return n + math.max(0, #fresh - listed)
+end
+
+local function claim_count_error(uid)
+  if CLAIMS_OPEN_MAX == 0 or privileged(uid) then
+    return nil
+  end
+  local n = open_claims(uid)
+  if n < CLAIMS_OPEN_MAX then
+    return nil
+  end
+  return string.format("you have %d open claim%s and %s allows %d per person, more claims give you no larger share, "
+    .. "resize one with %s modify ID --gb GB or end one with %s cancel ID", n, n == 1 and "" or "s", HOST, CLAIMS_OPEN_MAX, CLI, CLI)
+end
+
+local function placeholder(job_desc)
+  local body = string.gsub(job_desc.script or "", "#[^\n]*", "")
+  return string.match(body, "^%s*(.-)%s*$") == "exec sleep infinity"
+end
+
+local function pick_node(job_desc, held)
+  if PLACEHOLDER_NODE == "" then
+    return
+  end
+  if held and placeholder(job_desc) then
+    job_desc.req_nodes = PLACEHOLDER_NODE
+  elseif job_desc.exc_nodes == nil or job_desc.exc_nodes == "" then
+    job_desc.exc_nodes = PLACEHOLDER_NODE
+  else
+    job_desc.exc_nodes = job_desc.exc_nodes .. "," .. PLACEHOLDER_NODE
+  end
 end
 
 local function default_part(part_list)
@@ -288,6 +348,16 @@ local function commons_error(job_desc, uid)
     local err = claim_window_error(job_desc)
     if err then
       return err
+    end
+    if CLAIMS_OPEN_MAX > 0 and not privileged(uid) then
+      if job_desc.array_inx ~= nil and job_desc.array_inx ~= "" then
+        return "claims take no job arrays, claim each job separately"
+      end
+      err = claim_count_error(uid)
+      if err then
+        return err
+      end
+      table.insert(ACCEPTED[uid], os.time())
     end
   end
   return nil
@@ -380,6 +450,7 @@ function slurm_job_submit(job_desc, part_list, submit_uid)
   elseif has(part, "commons") then
     job_desc.requeue = claim_gb(job_desc.comment) and 0 or 1
   end
+  pick_node(job_desc, reserved or claim_gb(job_desc.comment) ~= nil)
   default_time_notice(job_desc, part_list, part)
   if reserved or claim_gb(job_desc.comment) == nil then
     maintenance_notice(job_desc, part_list, part)
@@ -417,6 +488,13 @@ function slurm_job_modify(job_desc, job_rec, part_list, modify_uid)
   if n ~= nil and out_of_pool(n) then
     slurm.log_user(string.format("--comment=gpu:%.0f is outside 1 to %d GB", n, POOL))
     return slurm.ERROR
+  end
+  if n ~= nil and claim_gb(job_rec.comment) == nil then
+    err = claim_count_error(job_rec.user_id)
+    if err then
+      slurm.log_user(err)
+      return slurm.ERROR
+    end
   end
   if n ~= nil or (job_desc.comment == nil and claim_gb(job_rec.comment) ~= nil) then
     local limit = job_desc.time_limit

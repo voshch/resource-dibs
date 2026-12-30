@@ -223,6 +223,13 @@ and `CLAIM_CAPS_EVERY_S` 300 s. Without a database every claim gets `claim_max_s
 
 A claim that ends or is preempted never restarts.
 
+## Number of claims
+
+A person's claims share one grant, so a second claim does not raise their share. By
+default there is no limit on how many claims a person has open. With `claims_open_max`
+(**setting**, off) a further claim is refused once that many are running or pending.
+Claims with a command count too. Bookings and batch jobs without GPU memory do not.
+
 ## Maintenance windows
 
 An admin schedules a window of up to 7 days (**fixed**, `MAINT_MAX_S`) with a reason.

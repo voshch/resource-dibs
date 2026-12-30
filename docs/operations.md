@@ -23,6 +23,37 @@ groups to log in too, put one line per group above the `pam_nologin.so` line in
 Keep a root shell open the first time you try this. If the dashboard is down during a
 window, `dibs-maint end --force` opens logins by hand.
 
+## Claims node
+
+A claim or booking without a command is a job that only sleeps, but Slurm still gives
+it a CPU, with two threads per core a whole core. On a box with 16 cores, 16 claims
+then leave no CPU for batch jobs or further claims. A second Slurm node on the same
+machine, with made-up CPUs, holds them instead:
+
+1. In `slurm.conf`, give each node its own files and add the claims node next to the
+   real one:
+
+       SlurmdPidFile=/run/slurmd-%n.pid
+       SlurmdSpoolDir=/var/spool/slurmd-%n
+       SlurmdParameters=config_overrides
+       NodeName=box1-claims NodeHostname=box1 Port=6821 CPUs=1024 Boards=1 SocketsPerBoard=1 CoresPerSocket=1024 ThreadsPerCore=1 RealMemory=102400 Gres=gpu:c0:1,shard:c0:22 State=UNKNOWN
+
+   Both nodes carry the same `Gres`. Start every line of `gres.conf` but `AutoDetect`
+   with `NodeName=box1,box1-claims`. The slurmd package must be built with multiple
+   slurmd support, as the ones of Debian and Ubuntu are.
+2. Keep the spool directory of the real node, so its running jobs survive:
+   `ln -s slurmd /var/spool/slurmd-box1`, and `mkdir /var/spool/slurmd-box1-claims`.
+3. Copy `slurmd.service` to `/etc/systemd/system/slurmd-claims.service` and start it
+   with `slurmd --systemd -N box1-claims`.
+4. Set `placeholder_node = box1-claims` in `/etc/dibs/submit.conf`.
+5. In a maintenance window, restart slurmctld, slurmd and slurmd-claims. Jobs that were
+   pending before the restart may still start on the claims node. Before the window ends,
+   run `scontrol update JobId=ID ExcNodeList=box1-claims` for each of them.
+
+`config_overrides` makes Slurm trust `slurm.conf` over the hardware it finds, on both
+nodes. A claim submitted while a batch job waits for CPUs starts with the next backfill
+round, up to 30 s later.
+
 ## Heartbeat to a second machine
 
 Local uptime checks cannot tell a dead machine from one that only lost its database.
@@ -65,6 +96,7 @@ Logs are in the journal: `journalctl -u dibs-dashboard -u dibs-watchdog`, and
 | no job can be submitted after a Slurm restart | slurmctld's log names the missing key or file of `/etc/dibs/submit.conf` |
 | `Invalid account` from sbatch | the person has no Slurm association, see install step 5 |
 | `not a user of this box` | the person is in none of the groups in `dashboard.json`, or has not logged in again since they were added |
+| claims stay pending with `ReqNodeNotAvail` | `systemctl status slurmd-claims`, when `placeholder_node` is set |
 | a booking is approved but never starts | `scontrol show job ID` names the reason, often CPUs or RAM held by other jobs |
 | nobody gets mail | `systemctl status dibs-outbox.path`, then `journalctl -u dibs-outbox` |
 | the watchdog stops nobody under pressure | `enforcement held` in its log says why, for example unreadable `nvidia-smi` output |

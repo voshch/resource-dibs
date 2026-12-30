@@ -4,6 +4,14 @@ Versions follow [semantic versioning](https://semver.org). Settings, hook format
 the API under `/api/v1` and the database schema change incompatibly only in a new
 major version. Its entry here says how to move.
 
+## 1.2.0
+
+- Claims and bookings without a command can sit on a Slurm node of their own, so they no
+  longer take CPUs from batch jobs. Off until `placeholder_node` is set in `submit.conf`,
+  see [Claims node](docs/operations.md#claims-node).
+- `claims_open_max` in `submit.conf` limits how many claims one person may have open. Off
+  by default.
+
 ## 1.1.0
 
 - The RAM figures in the Usage tab include shared memory, and the graph adds the system
