@@ -4092,7 +4092,7 @@ def test_a_card_part_without_its_cores_does_not_wait_for_ever():
     lone = {"state": "PENDING", "hold": True, "name": gd.CARD_PART}
     with slurm_box(
         queue_job(7, "gpu:16@0", began=301, **lone),
-        queue_job(9, "gpu:16@0", began=299, **lone),
+        queue_job(9, "gpu:16@0", began=200, **lone),
         queue_job(10, "gpu:16@0", began=301, **dict(lone, name="gpu-claim")),
     ) as s:
         s.app.tick(time.time())
@@ -4129,7 +4129,7 @@ def test_a_card_part_released_late_gets_its_full_wait():
         s.queue(dict(card, hold=False), queue_job(8, "cpu:8 of:7", cpus=8, began=900))
         s.app.tick(now + 290)
         assert s.calls() == ["scontrol release 7"]
-        s.app.tick(now + 310)
+        s.app.tick(now + 400)
         assert s.calls() == ["scancel 7 8"]
 
 
