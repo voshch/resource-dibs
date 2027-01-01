@@ -4,6 +4,15 @@ Versions follow [semantic versioning](https://semver.org). Settings, hook format
 the API under `/api/v1` and the database schema change incompatibly only in a new
 major version. Its entry here says how to move.
 
+## 1.4.0
+
+- The limit in the tiles of the Now tab is what you claimed or booked. Use up to it is
+  green, use above it up to your fair share is yellow, excess is red. The fair share has a
+  mark of its own without a number. See [What you see](docs/policy.md#three-kinds-of-use).
+- `dibs` shows the same: your limit, and how much of your use is claimed, not claimed and
+  excess, in color on a terminal. Its second line no longer names the fair share.
+- `/api/v1/state` also carries `cli_name`. Update `dibs-dashboard` together with the page.
+
 ## 1.3.0
 
 - A claim can hold CPU cores and RAM beside the card memory, or alone with 0 GB, without

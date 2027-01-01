@@ -3,7 +3,7 @@
 **DIBS: Dibs Is a Booking System.** It lets the people on one shared GPU machine
 split card memory fairly, without taking turns on the whole card.
 
-    dibs                                                  # who uses what, and how much you may use
+    dibs                                                  # who uses what, and how much of yours is claimed
     dibs claim 10 --for 3h -- python train.py             # memory now, for a few hours
     dibs claim 10 --cpus 8 --mem 20 --for 3h              # with CPU cores and RAM
     dibs book 16 --for 1d --from "tomorrow 09:00" --note "thesis runs"

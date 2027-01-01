@@ -1360,7 +1360,7 @@ def test_http_as_a_plain_user():
         assert request(s.tcp(), "GET", "/api/v1/me") == (200, YOU)
         status, state = request(s.unix(), "GET", "/api/v1/state")
         assert status == 200 and state.pop("disk")["total_gb"] > 0
-        assert state == dict(s.state, me=YOU, maintenance=[], cores=[], colors=s.app.colors())
+        assert state == dict(s.state, me=YOU, maintenance=[], cores=[], cli_name="dibs", colors=s.app.colors())
         assert request(s.unix(), "GET", "/api/v1/bookings?from=0&to=1") == (200, {"items": []})
         status, page = request(s.tcp(), "GET", "/")
         assert status == 200 and page.startswith(b"<!doctype html>")
@@ -1510,7 +1510,7 @@ def test_state_without_usable_ram_state_is_the_watchdog_state_alone():
         written, state = state_with_ram(doc)
         state.pop("disk")
         state.pop("colors")
-        assert state == dict(written, me=YOU, maintenance=[], cores=[]), doc
+        assert state == dict(written, me=YOU, maintenance=[], cores=[], cli_name="dibs"), doc
 
 
 def test_live_numbers_keep_one_decimal_and_fixed_sizes_stay_whole():

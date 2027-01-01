@@ -112,7 +112,7 @@ def sample_state(now):
                         "claim_mib": 12288,
                         "unreserved_mib": 0,
                         "fair_share_mib": 7370,
-                        "allowance_mib": 7370,
+                        "allowance_mib": 42186,
                         "active": True,
                         "last_seen": now,
                         "victim": None,
@@ -224,7 +224,7 @@ def two_cards(now):
                     "claim_mib": 4096,
                     "unreserved_mib": 0,
                     "fair_share_mib": 6144,
-                    "allowance_mib": 6144,
+                    "allowance_mib": 10240,
                     "active": True,
                     "last_seen": now,
                     "victim": None,
@@ -787,7 +787,7 @@ def test_render_usage_keeps_old_table_look():
     lines = ag.render_usage(state, state["cards"][0])
     assert lines[0] == "GPU 80.4 of 96 GB used (84%) on box1"
     assert lines[1] == (
-        "pool 88.0 GB for claims and bookings, 21.6 GB unreserved, fair share up to 7.2 GB each for 3 active users"
+        "pool 88.0 GB for claims and bookings: 74.0 GB claimed or booked, 39.1 GB in use is not claimed"
     )
     assert lines[2].startswith("under pressure")
     header = lines.index(f"{'USER':<14}{'MEMORY':>10}  {'PROCS':>5}  CONTEXT")
@@ -812,10 +812,7 @@ def test_render_you_without_deadline():
     now = time.time()
     state = sample_state(now)
     lines = ag.render_you(state, state["cards"][0], now)
-    assert lines == [
-        "you (alice): 12.0 GB in use, 0.0 GB of it outside claims and bookings, "
-        "where your fair share is 7.2 GB. Allowance in all 7.2 GB"
-    ]
+    assert lines == ["you (alice): limit 34.0 GB claimed, 12.0 GB in use: 12.0 GB claimed"]
 
 
 def test_render_you_shows_deadline_and_pending_kill():
@@ -823,7 +820,7 @@ def test_render_you_shows_deadline_and_pending_kill():
     state = sample_state(now)
     state["me"] = {"user": "carol", "admin": False}
     lines = ag.render_you(state, state["cards"][0], now)
-    assert lines[0].startswith("you (carol): 39.1 GB in use, 39.1 GB of it outside")
+    assert lines[0] == "you (carol): nothing claimed, 39.1 GB in use: 7.2 GB not claimed, 31.9 GB excess"
     assert lines[1] == (
         "  31.9 GB over your share (claim 123): free it by Tue 06 Oct 14:05 (in 5m), "
         "or processes outside claims and bookings get killed, largest first"
@@ -831,13 +828,22 @@ def test_render_you_shows_deadline_and_pending_kill():
     assert lines[2] == "  pid 3365961 (12.0 GB) gets SIGTERM Tue 06 Oct 14:05 (in 5m)"
 
 
-def test_render_you_unknown_user_gets_fair_share():
+def test_render_you_colors_the_three_kinds_of_use():
+    now = time.time()
+    state = sample_state(now)
+    alice = state["cards"][0]["users"]["alice"]
+    alice.update(used_mib=51200, claim_mib=34816, unreserved_mib=16384)
+    assert ag.render_you(state, state["cards"][0], now, color=True) == [
+        "you (alice): limit 34.0 GB claimed, 50.0 GB in use: \033[32m34.0 GB claimed\033[0m, "
+        "\033[33m7.2 GB not claimed\033[0m, \033[31m8.8 GB excess\033[0m"
+    ]
+
+
+def test_render_you_unknown_user_has_nothing():
     now = time.time()
     state = sample_state(now)
     state["me"] = {"user": "newcomer", "admin": False}
-    assert ag.render_you(state, state["cards"][0], now) == [
-        "you (newcomer): nothing on the card, fair share 7.2 GB outside claims and bookings"
-    ]
+    assert ag.render_you(state, state["cards"][0], now) == ["you (newcomer): nothing claimed, nothing in use"]
 
 
 def test_render_running_lists_claims_and_running_bookings():
@@ -1218,7 +1224,7 @@ def test_bare_view_end_to_end(tmp_path):
         lines = out.stdout.splitlines()
         assert lines[0] == "GPU 80.4 of 96 GB used (84%) on box1"
         assert any(line.startswith("carol") and "unreserved 39.1G, over fair share" in line for line in lines)
-        assert any(line.startswith("you (alice): 12.0 GB in use") for line in lines)
+        assert any(line == "you (alice): limit 34.0 GB claimed, 12.0 GB in use: 12.0 GB claimed" for line in lines)
         assert "running claims and bookings" in lines and "next bookings" in lines
         assert any(re.match(r"123\s+claim\s+alice\s+34\.0 / 40\.0\s+waiting", line) for line in lines)
         assert any(re.match(r"125\s+bob\s+40\.0\s+pending", line) for line in lines)
@@ -1912,7 +1918,7 @@ def test_book_reads_the_clock_after_the_note_prompt(tmp_path):
 
 ONE_CARD_STATUS = [
     "GPU 80.4 of 96 GB used (84%) on box1",
-    "pool 88.0 GB for claims and bookings, 21.6 GB unreserved, fair share up to 7.2 GB each for 3 active users",
+    "pool 88.0 GB for claims and bookings: 74.0 GB claimed or booked, 39.1 GB in use is not claimed",
     "under pressure: users over their fair share of the unreserved memory lose processes",
     "",
     "USER              MEMORY  PROCS  CONTEXT",
@@ -1920,8 +1926,7 @@ ONE_CARD_STATUS = [
     "bob               29.3G      1  booking 29.3G, in job 124",
     "alice             12.0G      1  claim 12.0G, in job 123",
     "",
-    "you (alice): 12.0 GB in use, 0.0 GB of it outside claims and bookings, where your fair share is 7.2 GB. "
-    "Allowance in all 7.2 GB",
+    "you (alice): limit 34.0 GB claimed, 12.0 GB in use: 12.0 GB claimed",
     "claim limit: 2h 45m right now",
     "",
     "running claims and bookings",
@@ -1986,13 +1991,12 @@ def test_status_on_two_cards_has_one_block_per_card():
     assert lines[second : second + 10] == [
         "GPU 1  NVIDIA GeForce RTX 2080 Ti",
         "4.0 of 11 GB used (36%) on box1",
-        "pool 10.0 GB for claims and bookings, 6.0 GB unreserved, fair share 6.0 GB",
+        "pool 10.0 GB for claims and bookings: 5.0 GB claimed or booked, 0.0 GB in use is not claimed",
         "",
         "USER              MEMORY  PROCS  CONTEXT",
         "alice              4.0G      1  claim 4.0G, in job 127",
         "",
-        "you (alice): 4.0 GB in use, 0.0 GB of it outside claims and bookings, where your fair share is 6.0 GB. "
-        "Allowance in all 6.0 GB",
+        "you (alice): limit 4.0 GB claimed, 4.0 GB in use: 4.0 GB claimed",
         "claim limit: 2h 45m right now",
         "",
     ]
@@ -2001,7 +2005,7 @@ def test_status_on_two_cards_has_one_block_per_card():
     lines = ag.render_cards(state, now)
     kill = [n for n, line in enumerate(lines) if line.startswith("  pid 3365961")]
     assert len(kill) == 1 and kill[0] < lines.index("GPU 1  NVIDIA GeForce RTX 2080 Ti")
-    assert lines[-1] == "you (carol): nothing on the card, fair share 6.0 GB outside claims and bookings"
+    assert lines[-1] == "you (carol): nothing claimed, nothing in use"
     state["cards"][1]["name"] = None
     assert "GPU 1" in ag.render_cards(state, now)
 

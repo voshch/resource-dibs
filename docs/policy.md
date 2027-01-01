@@ -36,6 +36,20 @@ never stopped.
 Memory is counted per person over all their processes on a card. It fills three
 layers in order: first the booking, then the claim grant, and the rest is unreserved.
 
+**What you see.** The bars of the web page and `dibs` show your use in three colors. The
+limit is what you claimed or booked.
+
+| Color | Use | On the page |
+|---|---|---|
+| Green | claimed or booked | up to the first mark, the limit |
+| Yellow | not claimed, within your fair share | up to the second mark |
+| Red | excess, above it | past the second mark |
+
+Yellow use runs while there is room. On a card your fair share shrinks when others claim,
+and what is above it then can be stopped, see [Pressure](#pressure). For RAM and CPU the
+second mark is the larger of your claims and your share. Without a claim the first mark is
+at 0.
+
 ## Grants
 
 Each card is its own pool. Its size is the shards of `--card` times `--shard-gb`

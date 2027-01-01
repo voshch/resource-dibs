@@ -149,21 +149,26 @@ h2 small, .note { color: var(--muted); font-weight: 400; font-size: 12px; }
 .tile .s { color: var(--muted); font-size: 12px; }
 .tile.mine { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
 .tile.alert .v { color: var(--critical); }
-.tiles.wide { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.tiles.wide { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
 .tile .k .alert { float: right; margin-left: 12px; }
 .shared .tile .k { line-height: 18px; }
 .tile .k .alert.red { color: var(--critical); font-weight: 600; }
 .tile .v small { font-size: 12px; font-weight: 400; color: var(--ink-2); }
-.own { display: grid; grid-template-columns: auto minmax(0, 1fr) 66px 68px; align-items: center; gap: 0 12px; margin-top: 6px; color: var(--ink-2); font-size: 12px; }
+.own { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px 12px; margin-top: 6px; color: var(--ink-2); font-size: 12px; }
+.own .parts { grid-column: 2; display: grid; grid-template-columns: minmax(max-content, 1.5fr) minmax(max-content, 1.15fr) minmax(max-content, 0.85fr); gap: 0 8px; }
+.own .parts span { white-space: nowrap; }
+.own .parts i { display: inline-block; width: 9px; height: 9px; margin-right: 5px; }
+.own .in i { background: var(--st-up); }
+.own .over i { background: var(--st-warn); }
+.own .red i { background: var(--critical); }
 .own b { display: block; color: var(--ink); font-size: 15px; font-weight: 600; white-space: nowrap; }
-.note.excess, .own .excess b { color: var(--warning); }
+.note.excess { color: var(--critical); }
 .note.excess.calm { color: var(--ink-2); }
-.note.excess.doomed, .own .doomed b, .fresh { color: var(--critical); font-weight: 600; }
+.note.excess.doomed, .own .excess b, .fresh { color: var(--critical); font-weight: 600; }
 .own, .cardhead, .tip, .tiles.wide .v, #barNote { font-variant-numeric: tabular-nums; }
 .steady { display: inline-grid; justify-items: end; white-space: nowrap; }
 .steady::after { content: attr(data-room); visibility: hidden; height: 0; overflow: hidden; }
 th .steady::after { font-size: 14px; font-weight: 400; }
-.own > span:not(:first-child) { text-align: right; }
 .own > .use { justify-self: start; }
 #users.fit table { table-layout: fixed; }
 .level { position: relative; height: 12px; background: var(--surface-2); }
@@ -171,8 +176,9 @@ th .steady::after { font-size: 14px; font-weight: 400; }
 .level .in { background: var(--st-up); }
 .level .over { background: var(--st-warn); }
 .level .red { background: var(--critical); }
-.level .over + .red { border-left: 1px solid var(--surface); }
+.level i + .red { border-left: 1px solid var(--surface); }
 .level .end { top: -4px; bottom: -4px; width: 2px; background: var(--ink); box-shadow: 0 0 0 1px var(--surface); z-index: 2; }
+.level .end.second { top: -2px; bottom: -2px; background: var(--muted); }
 button.info { position: relative; -webkit-tap-highlight-color: transparent; width: 16px; height: 16px; margin-left: 6px; padding: 0; border-radius: 50%; border-color: var(--muted); color: var(--ink-2); font: italic 600 11px/14px Georgia, serif; vertical-align: 1px; }
 button.info::after { content: ""; position: absolute; inset: -6px; }
 .level i:not(.end) { cursor: pointer; transition: transform 0.1s, box-shadow 0.1s; }
@@ -383,6 +389,10 @@ dd { margin: 0; overflow-wrap: anywhere; }
   .tile .v { font-size: 17px; }
   .fc .fc-toolbar-title { font-size: 14px; }
   .fc .fc-toolbar.fc-header-toolbar { flex-direction: column; align-items: stretch; }
+}
+@media (max-width: 360px) {
+  .own .parts { grid-column: 1 / -1; gap: 0 4px; }
+  .own .parts i { margin-right: 3px; }
 }
 </style>
 </head>
@@ -856,7 +866,7 @@ function renderNow(st) {
   const cards = st.cards && st.cards.length ? st.cards : [{}]
   const mineOn = c => (c.users || {})[app.me]
   const mine = cards.map(mineOn).filter(Boolean)
-  const allowance = sum(cards.map(c => mineOn(c) ? mineOn(c).allowance_mib : c.fair_share_mib))
+  const loose = sum(mine.map(u => u.unreserved_mib))
   for (const [id, cls] of [["tiles", "wide"], ["users", "fit"], ["kills", "fit"], ["stops", "fit"], ["jobs", "lines"]]) $(id).classList.toggle(cls, !!st.ram)
   $("tab-now").classList.toggle("shared", !!st.ram)
   $("barTitle").textContent = !st.ram ? "Card memory" : st.cpu ? "Memory and CPU" : "Memory"
@@ -871,8 +881,8 @@ function renderNow(st) {
   const victims = new Set(cards.flatMap(c => Object.entries(c.users || {}).filter(([, u]) => u.victim).map(([name]) => name))).size
   $("tiles").innerHTML = [
     tile(cards.length > 1 ? "Cards used" : "Card used", gb(sum(cards.map(c => c.used_mib))), `of ${gb(sum(cards.map(c => c.total_mib)))}`),
-    tile("Unreserved pool", gb(sum(cards.map(c => c.unreserved_mib))), `fair share up to ${gb(sum(cards.map(c => c.fair_share_mib)))}`),
-    tile("Your allowance", gb(allowance), mine.length ? `you use ${gb(sum(mine.map(u => u.used_mib)))}` : "you hold no GPU memory", "mine"),
+    tile("Unreserved pool", gb(sum(cards.map(c => c.unreserved_mib))), "neither claimed nor booked"),
+    tile("Your claims", gb(sum(mine.map(u => u.allowance_mib - u.fair_share_mib))), mine.length ? `you use ${gb(sum(mine.map(u => u.used_mib)))}, ${gb(loose)} not claimed` : "you hold no GPU memory", "mine"),
     tile("Pressure", st.pressure ? "yes" : "no", st.pressure ? `${victims} over allowance` : "nobody is killed", st.pressure ? "alert" : ""),
     tile("Pending kills", String((st.pending_kills || []).length), "processes", (st.pending_kills || []).length ? "alert" : ""),
     tile("Disk used", disk(st.disk?.used_gb), `of ${disk(st.disk?.total_gb)}`),
@@ -897,20 +907,22 @@ function claimSizes(block, size) {
 }
 
 function levelBar(d) {
-  const inside = d.own - d.excess, from = Math.max(d.limit, inside), gone = d.gone || 0
-  const scale = Math.max(d.limit / NOTCH_AT, from + d.excess + gone) || 1
+  const open = Math.max(d.claimed, d.within), from = Math.max(d.allowed, open + d.loose), gone = d.gone || 0
+  const scale = Math.max(d.allowed / NOTCH_AT, from + d.excess + gone) || 1
   const at = v => `${(v / scale * 100).toFixed(3)}%`
   const part = (cls, left, v, label) => v > 0 ? `<i class="${cls}" style="left: ${at(left)}; width: ${at(v)}" data-tip="${label} ${esc(d.fmt(v))}"></i>` : ""
-  return `<div class="level">${part("in", 0, inside, "within limit")}${part(d.doomed ? "red" : "over", from, d.excess, "excess")}${part("red", from + d.excess, gone, "stopped")}` +
-    `<i class="end" style="left: calc(${at(d.limit)} - 1px)" data-tip="limit ${esc(d.rows[0][1])}"></i></div>`
+  const mark = (cls, v, tip) => `<i class="end ${cls}" style="left: calc(${at(v)} - 1px)" data-tip="${esc(tip)}"></i>`
+  return `<div class="level">${part("in", 0, d.within, "claimed")}${part("over", open, d.loose, "not claimed")}${part("red", from, d.excess, "excess")}${part("red", from + d.excess, gone, "stopped")}` +
+    `${d.allowed > d.claimed ? mark("second", d.allowed, "excess starts here") : ""}${mark("", d.claimed, d.rows[0].join(" "))}</div>`
 }
 
 function ownTile(name, d) {
-  const cell = (v, k, cls = "") => `<span class="${cls}"><b>${some(v, d.short || d.fmt)}</b>${k}</span>`
+  const cell = (cls, v, k) => `<span class="${cls}"><b>${some(v, d.short || d.fmt)}</b><i></i>${esc(k)}</span>`
   const alerts = (d.alerts || []).filter(([text]) => text).map(([text, cls]) => `<span class="alert ${cls}">${esc(text)}</span>`).join("")
-  return `<div class="tile"><div class="k">${esc(name)}<button type="button" class="info" aria-label="About ${esc(name)}" data-rows="${esc(JSON.stringify(d.rows))}" data-line="${esc(d.line)}">i</button>${alerts}</div>` +
+  return `<div class="tile"><div class="k">${esc(name)}<button type="button" class="info" aria-label="About ${esc(name)}" data-rows="${esc(JSON.stringify(d.rows))}" data-line="${esc(d.line)}" data-cmd="${esc(d.cmd)}">i</button>${alerts}</div>` +
     `<div class="v">${steady(d.fmt(d.used), `tile ${name}`, d.unit)} <small>of ${(d.whole || d.fmt)(d.total)} used, ${Math.round(d.used / (d.total || 1) * 100)} %</small></div>` +
-    `<div class="own"><span>you</span>${levelBar(d)}${cell(d.own - d.excess, "within limit")}${cell(d.excess, "excess", d.doomed ? "doomed" : some(d.excess, d.fmt) !== "-" ? "excess" : "")}</div></div>`
+    `<div class="own"><span>you</span>${levelBar(d)}<div class="parts">${cell("in", d.within, d.claimed > 0 ? `of ${(d.short || size)(d.claimed).replace(/\.0$/, "")} claimed` : "claimed")}${cell("over", d.loose, "not claimed")}` +
+    `${cell(some(d.excess, d.fmt) !== "-" ? "red excess" : "red", d.excess, "excess")}</div></div></div>`
 }
 
 function useTile(name, used, total, own) {
@@ -919,9 +931,9 @@ function useTile(name, used, total, own) {
     `<div class="own"><span>you</span><span class="use"><b>${steady(some(own, coresNow), `own ${name}`, "CPUs")}</b>in use</span></div></div>`
 }
 
-function allowance(claimed, share, fmt) {
-  const limit = Math.max(claimed, share)
-  return { limit, rows: [["limit", fmt(limit)], ["your claims", fmt(claimed)], ["your share", fmt(share)]] }
+function ownUse(used, claimed, share, excess, fmt) {
+  const within = Math.min(used, claimed)
+  return { claimed, within, loose: used - within - excess, excess, allowed: Math.max(claimed, share), rows: [["limit, your claims", fmt(claimed)]] }
 }
 
 function gpuKinds(mine) {
@@ -941,22 +953,25 @@ function renderShared(st, cards) {
   const lostMib = lost.reduce((a, s) => a + s.size_mib, 0)
   const waiting = ram.claims.filter(c => c.state === "waiting").length
   const pool = sum(cards.map(c => c.pool_mib)), total = sum(cards.map(c => c.total_mib))
-  const reserved = sum(mine.map(u => u.allowance_mib - u.fair_share_mib)), limit = reserved + sum(cards.map(c => c.users?.[app.me]?.fair_share_mib ?? c.fair_share_mib))
+  const reserved = sum(mine.map(u => u.allowance_mib - u.fair_share_mib)), fair = sum(cards.map(c => c.users?.[app.me]?.fair_share_mib ?? c.fair_share_mib))
+  const loose = sum(mine.map(u => u.unreserved_mib)), excess = gpuExcess(cards, app.me), cli = st.cli_name
   const ramPool = ram.cap_mib - ram.margin_mib
-  const ramOwn = allowance(claimSizes(ram, "size_mib").get(app.me) || 0, ram.share_mib, size)
   const ramMine = ram.users[app.me], cpuMine = cpu?.users[app.me]
+  const ramOwn = ownUse(ramMine?.held_mib || 0, ramMine?.claims_mib ?? (claimSizes(ram, "size_mib").get(app.me) || 0), ram.share_mib, ramExcess(ram, ramMine), size)
   const cpuPool = cpu?.pool_milli ?? cpu?.total_milli, cpuUsed = cpu?.pool_milli == null ? cpu?.used_milli : cpu.used_milli - cpu.system_milli
   $("tiles").innerHTML = [
-    ownTile("GPU memory", { fmt: sizeNow, unit: "GB", whole: size, used: sum(cards.map(c => c.used_mib - (c.system_mib || 0))), total: pool, own: sum(mine.map(u => u.used_mib)), excess: gpuExcess(cards, app.me), limit,
-      rows: [["limit now", sizeNow(limit)], [`your ${gpuKinds(mine)}`, size(reserved)], ["plus your share now", sizeNow(limit - reserved)]],
-      line: "Excess is stopped when the card runs short, sometimes at once.", doomed: myKills.length > 0,
+    ownTile("GPU memory", { fmt: sizeNow, unit: "GB", whole: size, used: sum(cards.map(c => c.used_mib - (c.system_mib || 0))), total: pool,
+      claimed: reserved, within: sum(mine.map(u => u.used_mib - u.unreserved_mib)), loose: loose - excess, excess, allowed: reserved + fair, rows: [[`limit, your ${gpuKinds(mine)}`, size(reserved)]],
+      line: "Use that is not claimed may be stopped when others claim, first what is past the second mark.", cmd: `${cli} claim GB --for DUR`,
       alerts: [[kills.length ? `${kills.length} pending ${kills.length === 1 ? "kill" : "kills"}${myKills.length ? `, ${myKills.length === kills.length ? "" : `${myKills.length} `}yours` : ""}` : "", "red"]] }),
-    ownTile("RAM", { fmt: sizeNow, unit: "GB", used: ram.held_mib, total: ramPool, own: ramMine?.held_mib || 0, excess: ramExcess(ram, ramMine),
-      limit: ramOwn.limit, rows: [...ramOwn.rows, ["claimable now", sizeNow(ram.claimable_mib)]], gone: lost.reduce((a, s) => a + Math.min(s.size_mib, s.loan_mib), 0),
-      line: ram.mode === "log" ? "This is a trial, nothing is stopped yet." : "Excess can be stopped without warning.",
+    ownTile("RAM", { fmt: sizeNow, unit: "GB", used: ram.held_mib, total: ramPool,
+      ...ramOwn, rows: [...ramOwn.rows, ["claimable now", sizeNow(ram.claimable_mib)]], gone: lost.reduce((a, s) => a + Math.min(s.size_mib, s.loan_mib), 0),
+      line: ram.mode === "log" ? "This is a trial, nothing is stopped yet." : "Use that is not claimed and past the second mark may be stopped when others claim, without warning.",
+      cmd: `${cli} claim 0 --mem GB --for DUR`,
       alerts: [[lost.length ? `${size(lostMib)} stopped ${minutesAgo(lost[0].ts)}` : "", "red"], [waiting ? `${waiting} ${waiting === 1 ? "claim" : "claims"} waiting` : "", ""]] }),
-    !cpu ? "" : cpu.share_milli == null ? useTile("CPU", cpuUsed, cpuPool, cpuMine?.used_milli || 0) : ownTile("CPU", { fmt: coresNow, unit: "CPUs", whole: coresText, short: v => (v / 1000).toFixed(1), used: cpuUsed, total: cpuPool, own: cpuMine?.used_milli || 0, excess: cpuExcess(cpu, cpuMine),
-      ...allowance(claimSizes(cpu, "size_milli").get(app.me) || 0, cpu.share_milli, coresText), line: "Excess is slowed down first." }),
+    !cpu ? "" : cpu.share_milli == null ? useTile("CPU", cpuUsed, cpuPool, cpuMine?.used_milli || 0) : ownTile("CPU", { fmt: coresNow, unit: "CPUs", whole: coresText, short: v => (v / 1000).toFixed(1), used: cpuUsed, total: cpuPool,
+      ...ownUse(cpuMine?.used_milli || 0, cpuMine?.claims_milli ?? (claimSizes(cpu, "size_milli").get(app.me) || 0), cpu.share_milli, cpuExcess(cpu, cpuMine), coresText),
+      line: "Use that is not claimed and past the second mark is slowed down first.", cmd: `${cli} claim 0 --cpus N --for DUR` }),
   ].join("")
   const names = sharedNames(cards, ram, cpu)
   renderBar(cards, names)
@@ -1071,7 +1086,7 @@ function showTip(ev) {
   if (wrap) el?.classList.add("lit")
   tip.style.display = el ? "block" : "none"
   if (!el) return
-  if (el.dataset.rows) tip.innerHTML = `<dl>${JSON.parse(el.dataset.rows).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl><p>${esc(el.dataset.line)}</p>`
+  if (el.dataset.rows) tip.innerHTML = `<dl>${JSON.parse(el.dataset.rows).map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl><p>${esc(el.dataset.line)}</p><p>To claim: <code>${esc(el.dataset.cmd)}</code></p>`
   else {
     const [head, ...lines] = el.dataset.tip.split("\n")
     tip.innerHTML = lines.length ? [`<b>${esc(head)}</b>`, ...lines.map(esc)].join("<br>") : esc(head)

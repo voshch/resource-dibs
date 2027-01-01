@@ -2375,6 +2375,7 @@ def get_state(app, ident, query, body):
     data["disk"] = disk_usage(app.cfg["disks"])
     data["colors"] = app.colors()
     data["cores"] = app.cores(time.time())
+    data["cli_name"] = app.cfg["cli_name"]
     data.update(ram_blocks(load_json(app.cfg["ram_state"], None), ident, time.time()))
     if app.cfg["dashboard_url"]:
         data["dashboard_url"] = app.cfg["dashboard_url"]

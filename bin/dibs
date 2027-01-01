@@ -25,7 +25,7 @@ import urllib.parse
 CLIENT_CONF = "/etc/dibs/client.json"
 CLI = "dibs"
 SOCKET = "/run/dibs/api.sock"
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 SBATCH = "/usr/bin/sbatch"
 SBATCH_TIMEOUT_S = 120
 PREFIX = "/api/v1"
@@ -49,6 +49,7 @@ CLOCK_RE = re.compile(r"(?:(\d+)-)?(\d+):(\d\d):(\d\d)")
 HHMM_RE = re.compile(r"(tomorrow\s+)?(\d{1,2}):(\d\d)")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 TRANSIENT = (500, 503)
+COLORS = {"green": 32, "yellow": 33, "red": 31}
 
 GB_FMT = "  GB     whole GB of card memory (1 GB = 1024 MiB), like 40"
 DUR_FMT = "  DUR    90m, 3h, 1d, 1d12h, HH:MM:SS or D-HH:MM:SS"
@@ -59,7 +60,7 @@ ID_FMT = "  ID     job id as claim, book and {cli} bookings print it, like 123"
 WINDOW_FMT = "  ID     window id as {cli} maint prints it, like 3"
 
 USAGE = [
-    ("", "card usage by user, your allowance, claims, next bookings"),
+    ("", "card usage by user, what you claimed and use, claims, next bookings"),
     (
         "claim GB --for DUR [--from WHEN] [--detach] [--cpus N] [--mem GB] [-- CMD ...]",
         "short-term memory, granted within minutes, with CPU cores and RAM if you like",
@@ -869,13 +870,13 @@ def render_usage(state, card):
     """Card header and memory by user."""
     total, used = card["total_mib"], card["used_mib"]
     share = used * 100 // total if total else 0
-    active = sum(1 for u in card["users"].values() if u["active"])
+    reserved = max(0, total - card["unreserved_mib"] - card["system_mib"])
+    loose = sum(u["unreserved_mib"] for u in card["users"].values())
     head = f"{used / 1024:.1f} of {total / 1024:.0f} GB used ({share}%) on {state['host']}"
     lines = [
         f"GPU {head}" if len(state["cards"]) == 1 else head,
-        f"pool {gb(card['pool_mib'])} GB for claims and bookings, {gb(card['unreserved_mib'])} GB "
-        f"unreserved, fair share {'up to ' if active > 1 else ''}{gb(card['fair_share_mib'])} GB"
-        + (f" each for {active} active users" if active > 1 else ""),
+        f"pool {gb(card['pool_mib'])} GB for claims and bookings: {gb(reserved)} GB claimed or booked, "
+        f"{gb(loose)} GB in use is not claimed",
     ]
     if card["pressure"]:
         lines.append("under pressure: users over their fair share of the unreserved memory lose processes")
@@ -893,20 +894,36 @@ def render_usage(state, card):
     return lines
 
 
-def render_you(state, card, now):
-    """The caller's use, allowance and any deadline against them on card."""
+def painted(text, color, on):
+    """text in color when on."""
+    return f"\033[{COLORS[color]}m{text}\033[0m" if on else text
+
+
+def use_colors(stream):
+    """Whether stream is a terminal that wants colors."""
+    return stream.isatty() and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+
+
+def render_you(state, card, now, color=False):
+    """The caller's limit, use by kind and any deadline against them on card."""
     name = state["me"]["user"]
     u = card["users"].get(name)
     shown = clean(name)
     fair = u["fair_share_mib"] if u else card["fair_share_mib"]
+    claimed = u["allowance_mib"] - fair if u else 0
+    limit = f"limit {gb(claimed)} GB claimed" if claimed else "nothing claimed"
     if u and u["used_mib"]:
-        lines = [
-            f"you ({shown}): {gb(u['used_mib'])} GB in use, {gb(u['unreserved_mib'])} GB of it outside "
-            f"claims and bookings, where your fair share is {gb(fair)} GB. "
-            f"Allowance in all {gb(u['allowance_mib'])} GB"
+        loose = u["unreserved_mib"]
+        excess = max(0, loose - fair)
+        kinds = [
+            (u["used_mib"] - loose, "claimed", "green"),
+            (loose - excess, "not claimed", "yellow"),
+            (excess, "excess", "red"),
         ]
+        parts = [painted(f"{gb(mib)} GB {kind}", tone, color) for mib, kind, tone in kinds if mib]
+        lines = [f"you ({shown}): {limit}, {gb(u['used_mib'])} GB in use: {', '.join(parts)}"]
     else:
-        lines = [f"you ({shown}): nothing on the card, fair share {gb(fair)} GB outside claims and bookings"]
+        lines = [f"you ({shown}): {limit}, nothing in use"]
     victim = u["victim"] if u else None
     if victim:
         over = u["unreserved_mib"] - fair
@@ -921,14 +938,14 @@ def render_you(state, card, now):
     return lines
 
 
-def render_cards(state, now):
+def render_cards(state, now, color=False):
     """Usage and the caller's lines per card, one headed block per card when there are several."""
     cards = state["cards"]
     if len(cards) == 1:
-        return [*render_usage(state, cards[0]), "", *render_you(state, cards[0], now)]
+        return [*render_usage(state, cards[0]), "", *render_you(state, cards[0], now, color)]
     lines = []
     for card in cards:
-        lines += ["", card_label(card), *render_usage(state, card), "", *render_you(state, card, now)]
+        lines += ["", card_label(card), *render_usage(state, card), "", *render_you(state, card, now, color)]
     return lines[1:]
 
 
@@ -1575,13 +1592,13 @@ def render_windows(windows):
     return table(["ID", "STATE", "FROM", "UNTIL", "LENGTH", "REASON", "BY"], rows, right={0})
 
 
-def render_status(state, items, pending, now):
+def render_status(state, items, pending, now, color=False):
     """The bare view: maintenance, cards, the caller, running jobs, next bookings and pending approvals."""
     maint = render_maintenance(state.get("maintenance", []), now)
     lines = [
         *maint,
         *([""] if maint else []),
-        *render_cards(state, now),
+        *render_cards(state, now, color),
         f"claim limit: {fmt_dur(state['me']['claim_max_s'])} right now",
         "",
         *render_running(state, now),
@@ -1604,7 +1621,7 @@ def cmd_status(api, args, cmd):
     age = staleness(state)
     lines = [f"card data is {age}, the watchdog may be down"] if age else []
     pending = len(api.call("GET", "/admin/pending")["items"]) if state["me"]["admin"] else 0
-    lines += render_status(state, items, pending, now)
+    lines += render_status(state, items, pending, now, use_colors(sys.stdout))
     print("\n".join(lines))
     return 0
 
