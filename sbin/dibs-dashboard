@@ -1311,7 +1311,8 @@ class App:
         self.waste = {}
         self.claim_caps = {}
         self.caps_at = 0.0
-        self.cores_cache = (0.0, [])
+        self.cores_cache = (0.0, [], None)
+        self.cores_version = object()
         self.cores_lock = threading.Lock()
         self.warned = {}
         self.released = {}
@@ -1582,8 +1583,9 @@ class App:
     def cores(self, now):
         """The cores and RAM of every claim that holds some, read at most every CORES_FRESH_S while none waits."""
         with self.cores_lock:
-            then, last = self.cores_cache
-            if now - then < (CORES_FRESH_S if all(c["state"] == "active" for c in last) else 1):
+            version = self.cores_version
+            then, last, seen = self.cores_cache
+            if seen is version and now - then < (CORES_FRESH_S if all(c["state"] == "active" for c in last) else 1):
                 return last
             rows = self.squeue()
             docs = []
@@ -1599,8 +1601,12 @@ class App:
                     | cores_doc(row, rows)
                     | {"start": row["start"], "end": end}
                 )
-            self.cores_cache = (now, docs)
+            self.cores_cache = (now, docs, version)
             return docs
+
+    def jobs_changed(self):
+        """Make the next cores() read Slurm again, also when a read is under way."""
+        self.cores_version = object()
 
     def claim_jobs(self, job_id, user):
         """The Slurm jobs of user's claim job_id: itself and the one that holds its cores."""
@@ -1620,7 +1626,10 @@ class App:
                 'this server runs with Slurm off ("slurm": false in its config), '
                 "it cannot submit, release or cancel jobs",
             )
-        r = run(cmd, **kw)
+        try:
+            r = run(cmd, **kw)
+        finally:
+            self.jobs_changed()
         if r.returncode:
             raise ApiError(
                 409,
@@ -1653,6 +1662,8 @@ class App:
             raise ApiError(
                 504, f"sbatch did not finish within {SUBMIT_TIMEOUT_S} s, see whether the job exists"
             ) from None
+        finally:
+            self.jobs_changed()
         if p.returncode:
             raise ApiError(409, f"sbatch refused: {(err or out).strip()}")
         return int(out.strip().split(";")[0])
@@ -2577,6 +2588,7 @@ def post_registration(app, ident, query, body):
         )
     if registered((app.db_notes([job_id]).get(job_id) or {}).get("submitted"), row["submit"]):
         raise ApiError(409, f"job {job_id} is already registered")
+    app.jobs_changed()
     now = time.time()
     state = app.state()
     with app.lock:

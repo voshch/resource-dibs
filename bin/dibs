@@ -25,7 +25,7 @@ import urllib.parse
 CLIENT_CONF = "/etc/dibs/client.json"
 CLI = "dibs"
 SOCKET = "/run/dibs/api.sock"
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 SBATCH = "/usr/bin/sbatch"
 SBATCH_TIMEOUT_S = 120
 PREFIX = "/api/v1"
@@ -36,6 +36,7 @@ WINDOW_S = 366 * 86400
 NEXT_BOOKINGS = 5
 CORES_SOON_S = 60
 CORES_QUIET_S = 3
+CORES_READ_S = 10
 NOTE_WIDTH = 40
 MAINT_REASON_WIDTH = 60
 STALE_S = 30
@@ -313,11 +314,12 @@ WAIT_HELP = """\
 usage:
   {cli} wait ID
       checks every 2 s, exits 0 once ID is active and 1 if it is gone
-      (cancelled, ended, or never existed)
+      (cancelled, ended, or never existed) or if its claimed CPUs stay unknown
   {cli} wait --exec ID -- CMD ...
       the same, then runs CMD in place of {cli} once ID is active, with
       CUDA_VISIBLE_DEVICES set to the card of ID when the box has several cards.
-      Exits 1 if ID is gone, 127 if CMD cannot run, else with the status of CMD
+      Exits 1 without running CMD if ID is gone or its CPUs stay unknown, 127
+      if CMD cannot run, else with the status of CMD
 
 formats:
 {ID_FMT}
@@ -337,7 +339,8 @@ usage:
       prints export CUDA_VISIBLE_DEVICES=GPU-... naming the cards of all your
       running claims and bookings, for eval in a shell. With claimed cores also
       export DIBS_CPUS=2-5,18-21, a list for taskset -c. Exits 1 with the reason
-      when you have none or their cards have no known device id
+      when you have none, their cards have no known device id or the CPUs of a
+      claim stay unknown
   {cli} env ID
       the same for claim or booking ID only, yours or not
 
@@ -1134,11 +1137,6 @@ def cores_by_claim(state):
     return {c["id"]: c for c in state.get("cores", []) if owners.get(c["id"], c["user"]) == c["user"]}
 
 
-def find_cores(state, job_id):
-    """The cores and RAM of claim job_id, None without."""
-    return cores_by_claim(state).get(job_id)
-
-
 def find_item(api, job_id):
     for i in api.call("GET", "/bookings", **window(time.time()))["items"]:
         if i["id"] == job_id:
@@ -1223,12 +1221,46 @@ def wait_for(api, job_id, out, grace_until=0.0, with_cores=False):
         time.sleep(POLL_S)
 
 
-def child_env(state, job_id, cmd, out):
+def read_cores(api, wanted, otherwise):
+    """{id: cores or None} of the items wanted(item) picks, with the CPU list of all cores.
+
+    Reads for up to CORES_READ_S until every list is known, then fails with otherwise as what that means.
+    """
+    until = time.monotonic() + CORES_READ_S
+    while True:
+        try:
+            items = [i for i in api.call("GET", "/bookings", **window(time.time()))["items"] if i["state"] not in ENDED]
+            cores = {i["id"]: i.get("cores") for i in items if wanted(i)}
+            unknown = [str(job_id) for job_id, c in cores.items() if c and not c["cpu_list"]]
+            if not unknown:
+                return cores
+            problem = Failed(
+                0, f"the CPUs of claim {', '.join(unknown)} are still unknown after {CORES_READ_S} s, {otherwise}"
+            )
+        except (Down, Failed) as e:
+            if isinstance(e, Failed) and e.status not in TRANSIENT:
+                raise
+            problem = e
+        if time.monotonic() >= until:
+            raise problem
+        time.sleep(POLL_S / 4)
+
+
+def cores_to_use(api, job_id, otherwise, with_cores=False):
+    """The cores of active job job_id, None for one without, which fails with with_cores."""
+    cores = read_cores(api, lambda i: i["id"] == job_id, otherwise)
+    if job_id not in cores:
+        raise Failed(0, f"job {job_id} is gone (cancelled or ended), {otherwise}")
+    if with_cores and not cores[job_id]:
+        raise Failed(0, f"claim {job_id} has lost its CPUs, {otherwise}")
+    return cores[job_id]
+
+
+def child_env(state, job_id, cores, cmd, out):
     """The environment for cmd under job_id, CUDA_VISIBLE_DEVICES naming its card when the box has several."""
     env = dict(os.environ)
     cards = state["cards"]
-    cores = find_cores(state, job_id)
-    if cores and cores["cpu_list"]:
+    if cores:
         env["DIBS_CPUS"] = cores["cpu_list"]
     kind, job = find_job(state, job_id)
     if len(cards) == 1 or job is None:
@@ -1268,13 +1300,9 @@ def cpu_numbers(text):
     return out
 
 
-def use_claimed_cpus(state, job_id, cmd, out):
-    """Move this process to the CPUs of claim job_id, which cmd inherits."""
-    cores = find_cores(state, job_id)
+def use_claimed_cpus(cores, cmd, out):
+    """Move this process to the CPUs of cores, which cmd inherits."""
     if not cores:
-        return
-    if not cores["cpu_list"]:
-        print(f"the CPUs of claim {job_id} are unknown, {cmd[0]} runs on any", file=out, flush=True)
         return
     try:
         os.sched_setaffinity(0, cpu_numbers(cores["cpu_list"]))
@@ -1547,8 +1575,11 @@ def run_claimed(api, args, cmd):
         state = wait_for(api, job_id, sys.stderr, (item["start"] or 0) + 30, wants_cores(args, cmd))
         if state is None:
             return 1
-        env = child_env(state, job_id, cmd, sys.stderr)
-        use_claimed_cpus(state, job_id, cmd, sys.stderr)
+        cores = None
+        if wants_cores(args, cmd):
+            cores = cores_to_use(api, job_id, f"{cmd[0]} was not run", True)
+        env = child_env(state, job_id, cores, cmd, sys.stderr)
+        use_claimed_cpus(cores, cmd, sys.stderr)
         return run_child(cmd, env)
     except KeyboardInterrupt:
         return 130
@@ -1801,10 +1832,11 @@ def cmd_wait(api, args, cmd):
     state = wait_for(api, args.id, sys.stdout)
     if state is None:
         return 1
+    cores = cores_to_use(api, args.id, f"{cmd[0]} was not run" if cmd else f"{CLI} env {args.id} has none to print")
     if not cmd:
         return 0
-    env = child_env(state, args.id, cmd, sys.stdout)
-    use_claimed_cpus(state, args.id, cmd, sys.stdout)
+    env = child_env(state, args.id, cores, cmd, sys.stdout)
+    use_claimed_cpus(cores, cmd, sys.stdout)
     sys.stdout.flush()
     sys.stderr.flush()
     try:
@@ -1814,13 +1846,24 @@ def cmd_wait(api, args, cmd):
         return 127
 
 
+def running_cores(api, jobs, wanted):
+    """The cores of the claims wanted(item) picks that run by their item or are in jobs."""
+    ids = {job["id"] for _, job in jobs}
+    found = read_cores(
+        api,
+        lambda i: wanted(i) and (i["id"] in ids or i["state"] not in ("pending", "approved")),
+        "nothing was printed",
+    )
+    return [c for c in found.values() if c]
+
+
 def cmd_env(api, args, cmd):
     state = api.call("GET", "/state")
     if args.id is None:
         me = state["me"]["user"]
         jobs = [("claim", c) for c in state["claims"] if c["user"] == me]
         jobs += [("booking", b) for b in state["bookings"] if b["user"] == me and b["state"] == "running"]
-        cores = [c for c in cores_by_claim(state).values() if c["user"] == me and c["state"] == "active"]
+        cores = running_cores(api, jobs, lambda i: i["user"] == me)
         if not jobs and not cores:
             print(
                 f"{CLI} env: you have no running claims or bookings, {CLI} claim or book gets one, "
@@ -1830,7 +1873,8 @@ def cmd_env(api, args, cmd):
             return 1
     else:
         kind, job = find_job(state, args.id)
-        cores = [c for c in [find_cores(state, args.id)] if c and c["state"] == "active"]
+        jobs = [(kind, job)] if job else []
+        cores = running_cores(api, jobs, lambda i: i["id"] == args.id)
         if job is None and not cores:
             print(
                 f"{CLI} env: job {args.id} is not running (pending, upcoming, ended, or never existed), "
@@ -1838,7 +1882,6 @@ def cmd_env(api, args, cmd):
                 file=sys.stderr,
             )
             return 1
-        jobs = [(kind, job)] if job else []
     uuids = []
     for kind, job in jobs:
         card = card_of(state, job)
@@ -1854,7 +1897,7 @@ def cmd_env(api, args, cmd):
             )
         elif state["cards"][card]["uuid"] not in uuids:
             uuids.append(state["cards"][card]["uuid"])
-    cpus = [c["cpu_list"] for c in cores if c["cpu_list"]]
+    cpus = [c["cpu_list"] for c in cores]
     if not uuids and not cpus:
         print(f"{CLI} env: nothing to print, leave CUDA_VISIBLE_DEVICES as it is", file=sys.stderr)
         return 1

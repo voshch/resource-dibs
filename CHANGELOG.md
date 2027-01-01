@@ -4,6 +4,15 @@ Versions follow [semantic versioning](https://semver.org). Settings, hook format
 the API under `/api/v1` and the database schema change incompatibly only in a new
 major version. Its entry here says how to move.
 
+## 1.4.1
+
+- A command of a claim with cores no longer runs on any CPU, and without `DIBS_CPUS`, when
+  it starts within seconds of the claim. `dibs-dashboard` served a list from before the claim.
+- When the CPUs of a claim stay unknown for 10 s, `dibs claim ... -- CMD` ends with an error
+  and cancels the claim, and `dibs wait` and `dibs env` exit 1. Before, the command ran on
+  any CPU and `dibs env` left `DIBS_CPUS` out. They stay unknown without
+  `ConstrainCores=yes`, see [Claims of cores](docs/operations.md#claims-of-cores).
+
 ## 1.4.0
 
 - The limit in the tiles of the Now tab is what you claimed or booked. Use up to it is

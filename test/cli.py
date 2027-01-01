@@ -425,6 +425,7 @@ class Fixture:
         self.register_delay = 0.0
         self.register_started = threading.Event()
         self.state_failures = 0
+        self.unlisted_reads = 0
         self.now = time.time()
         self.state = sample_state(self.now)
         self.items = sample_items(self.now)
@@ -562,6 +563,8 @@ class Fixture:
             protect=body.get("protect"),
             card=self.place,
         )
+        if "cpus" in plan and "command" not in body:
+            registered["cores"] = dict(CORES, cpu_list=ONE_CPU)
         self.items.append(registered)
         return 201, registered
 
@@ -622,6 +625,10 @@ class Fixture:
                 return 503, {"error": "state.json is 90 s old"}
             return 200, self.current_state()
         if method == "GET" and path == api + "/bookings":
+            if self.unlisted_reads:
+                self.unlisted_reads -= 1
+                hidden = [dict(i, cores=dict(i["cores"], cpu_list=None)) if i.get("cores") else i for i in self.items]
+                return 200, {"items": hidden}
             return 200, {"items": self.items}
         if method == "GET" and path == api + "/admin/pending":
             return 200, {"items": [i for i in self.items if i["state"] == "pending"]}
@@ -2581,6 +2588,17 @@ CORES = {
 }
 
 
+ONE_CPU = str(min(os.sched_getaffinity(0)))
+CPU_PROBE = "import os; print(os.environ.get('DIBS_CPUS'), sorted(os.sched_getaffinity(0)))"
+
+
+def run_reading(fx, seconds, *args):
+    """Run the command line with seconds as the time it reads again for the CPUs of a claim."""
+    code = f"import sys, cli\ncli.ag.CORES_READ_S = {seconds}\nsys.exit(cli.ag.main(sys.argv[1:]))"
+    env = dict(fx.env, PYTHONPATH=str(ROOT / "test"), PYTHONDONTWRITEBYTECODE="1")
+    return subprocess.run([sys.executable, "-c", code, *args], capture_output=True, text=True, env=env)
+
+
 def with_cores(fx, job_id, **over):
     """Give claim job_id of the fixture cores, in its item and in the state."""
     cores = dict(CORES, **over)
@@ -2621,6 +2639,55 @@ def test_a_refused_second_job_takes_the_card_part_with_it(tmp_path):
         [card] = fx.sbatch_calls()
         assert "--comment=gpu:4" in card and "--hold" in card
         assert len(fx.find("DELETE", "/api/v1/claims/200")) == 1
+
+
+def test_a_command_runs_on_its_cpus_when_the_state_lacks_them(tmp_path):
+    with fixture(tmp_path) as fx:
+        for gb in ("0", "4"):
+            fx.unlisted_reads = 3
+            probe = ("--", sys.executable, "-c", CPU_PROBE)
+            done = run_reading(fx, 60, "claim", gb, "--cpus", "1", "--for", "1h", *probe)
+            assert (done.returncode, done.stdout) == (0, f"{ONE_CPU} [{ONE_CPU}]\n"), done.stderr
+            assert "cores" not in fx.state
+
+
+def test_a_command_does_not_run_while_its_cpus_are_unknown(tmp_path):
+    with fixture(tmp_path) as fx:
+        fx.unlisted_reads = 1000
+        ran = tmp_path / "ran"
+        done = run_reading(fx, 0, "claim", "0", "--cpus", "1", "--for", "1h", "--", "touch", str(ran))
+        assert done.returncode == 1 and not ran.exists()
+        assert "the CPUs of claim 200 are still unknown" in done.stderr and "touch was not run" in done.stderr
+        assert len(fx.find("DELETE", "/api/v1/claims/200")) == 1
+
+
+def test_wait_runs_its_command_on_the_cpus_or_not_at_all(tmp_path):
+    with fixture(tmp_path) as fx:
+        fx.items.append(item(300, "alice", "claim", 0, "active", fx.now, fx.now + 3600, mine=True, card=None))
+        with_cores(fx, 300, cpu_list=ONE_CPU)
+        del fx.state["cores"]
+        wait = ("wait", "--exec", "300", "--", sys.executable, "-c", CPU_PROBE)
+        fx.unlisted_reads = 3
+        done = run_reading(fx, 60, *wait)
+        assert done.returncode == 0 and done.stdout.endswith(f"\n{ONE_CPU} [{ONE_CPU}]\n"), done.stdout
+        fx.unlisted_reads = 1000
+        done = run_reading(fx, 0, *wait)
+        assert done.returncode == 1 and "was not run" in done.stderr and "[" not in done.stdout
+        assert run_reading(fx, 0, "wait", "300").returncode == 1
+
+
+def test_env_prints_the_cpus_or_fails(tmp_path):
+    with fixture(tmp_path) as fx:
+        with_cores(fx, 123)
+        del fx.state["cores"]
+        for argv in (("env", "123"), ("env",)):
+            fx.unlisted_reads = 3
+            done = run_reading(fx, 60, *argv)
+            assert done.returncode == 0 and done.stdout.endswith("export DIBS_CPUS=2-5,18-21\n"), argv
+            fx.unlisted_reads = 1000
+            done = run_reading(fx, 0, *argv)
+            assert (done.returncode, done.stdout) == (1, ""), argv
+            assert "the CPUs of claim 123 are still unknown" in done.stderr
 
 
 def test_cores_of_somebody_else_never_show_on_a_claim(tmp_path):

@@ -4043,6 +4043,68 @@ def test_cores_belong_to_their_claim():
         assert [(c["id"], c["user"], c["card"]) for c in state["cores"]] == [(7, ME, True), (9, "bob", False)]
 
 
+@contextlib.contextmanager
+def long_cores_cache():
+    """A dashboard that reads the claimed cores again only when it knows of a change."""
+    fresh, gd.CORES_FRESH_S = gd.CORES_FRESH_S, H
+    try:
+        yield
+    finally:
+        gd.CORES_FRESH_S = fresh
+
+
+def claimed_cores(s):
+    return [(c["id"], c["cpus"]) for c in request(s.unix(), "GET", "/api/v1/state")[1]["cores"]]
+
+
+def test_the_state_has_the_cores_of_a_claim_registered_just_now():
+    alone = queue_job(8, "cpu:8", cpus=8, began=10)
+    with long_cores_cache(), slurm_box() as s:
+        assert claimed_cores(s) == []
+        s.queue(alone)
+        assert request(s.unix(), "POST", "/api/v1/registrations", {"id": 8, "kind": "claim"})[0] == 201
+        assert claimed_cores(s) == [(8, 8)]
+
+
+def test_the_state_follows_a_change_and_a_cancel():
+    with long_cores_cache(), slurm_box(CARD, CORES) as s:
+        [before] = request(s.unix(), "GET", "/api/v1/state")[1]["cores"]
+        assert request(s.unix(), "POST", "/api/v1/claims/7", {"for": "2h"})[0] == 200
+        s.queue(CARD, dict(CORES, end_time=number(before["end"] + H)))
+        [after] = request(s.unix(), "GET", "/api/v1/state")[1]["cores"]
+        assert after["end"] == before["end"] + H
+        assert request(s.unix(), "DELETE", "/api/v1/claims/7")[0] == 200
+        s.queue()
+        assert claimed_cores(s) == []
+
+
+def test_a_read_under_way_while_a_claim_registers_is_not_kept():
+    with long_cores_cache(), slurm_box() as s:
+        squeue = s.tmp / "bin/squeue"
+        slow = s.tmp / "bin/slow"
+        slow.write_text(
+            f"#!/bin/sh\ncat {s.tmp}/queue.json > {s.tmp}/old\ntouch {s.tmp}/reading\n"
+            f"while [ ! -e {s.tmp}/go ]; do sleep 0.05; done\ncat {s.tmp}/old\n"
+        )
+        slow.chmod(0o755)
+        quick = s.tmp / "bin/quick"
+        shutil.copy(squeue, quick)
+        slow.rename(squeue)
+        reader = threading.Thread(target=s.app.cores, args=(time.time(),))
+        reader.start()
+        until = time.monotonic() + 60
+        while not (s.tmp / "reading").exists() and time.monotonic() < until:
+            time.sleep(0.05)
+        quick.rename(squeue)
+        s.queue(queue_job(8, "cpu:8", cpus=8, began=10))
+        try:
+            assert request(s.unix(), "POST", "/api/v1/registrations", {"id": 8, "kind": "claim"})[0] == 201
+        finally:
+            (s.tmp / "go").touch()
+            reader.join()
+        assert claimed_cores(s) == [(8, 8)]
+
+
 def test_a_claim_ends_and_changes_as_a_whole():
     with slurm_box(CARD, CORES) as s:
         assert request(s.unix(), "POST", "/api/v1/claims/7", {"for": "2h"})[0] == 200

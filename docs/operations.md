@@ -58,7 +58,8 @@ round, up to 30 s later.
 
 Claims with `--cpus` or `--mem` need `SelectType=select/cons_tres` with
 `SelectTypeParameters=CR_Core_Memory` in `slurm.conf`, and `ConstrainCores=yes` in
-`cgroup.conf`, which is where dibs reads the CPUs of a claim.
+`cgroup.conf`, which is where dibs reads the CPUs of a claim. Without it `dibs claim`
+does not run a command after `--`, and `dibs wait` and `dibs env` exit 1 for such claims.
 
 To take unused cores back, run `systemctl enable --now dibs-ram`.
 

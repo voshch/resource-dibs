@@ -252,7 +252,8 @@ which are 2 cores. `--mem` without `--cpus` takes one core with it. `--cpus` wit
 
 **Using them.** `dibs claim` prints the CPUs, like `8 CPUs (4 cores): 2-5,18-21`. A command
 after `--` runs on them. Start other work with `taskset -c 2-5,18-21 CMD`, or with
-`taskset -c $DIBS_CPUS CMD` after `eval "$(dibs env ID)"`.
+`taskset -c $DIBS_CPUS CMD` after `eval "$(dibs env ID)"`. When the CPUs stay unknown for
+10 s, the command does not run and the claim is cancelled. `dibs env` and `dibs wait` exit 1.
 
 **Two jobs, one claim.** The cores are a second Slurm job in `commons` with the comment
 `cpu:8 mem:20 of:ID`, where `ID` is the claim. Its terms are stored nowhere else. `of:` counts only for a claim
