@@ -25,7 +25,7 @@ import urllib.parse
 CLIENT_CONF = "/etc/dibs/client.json"
 CLI = "dibs"
 SOCKET = "/run/dibs/api.sock"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 SBATCH = "/usr/bin/sbatch"
 SBATCH_TIMEOUT_S = 120
 PREFIX = "/api/v1"
@@ -34,11 +34,14 @@ POLL_S = 2.0
 LEAD_S = 24 * 3600
 WINDOW_S = 366 * 86400
 NEXT_BOOKINGS = 5
+CORES_SOON_S = 60
+CORES_QUIET_S = 3
 NOTE_WIDTH = 40
 MAINT_REASON_WIDTH = 60
 STALE_S = 30
 PARTITION = {"claim": "commons", "booking": "reserved"}
 JOB_NAME = {"claim": "gpu-claim", "booking": "gpu-booking"}
+CARD_PART = "gpu-claim-part"
 ENDED = ("done", "cancelled", "denied")
 
 DUR_RE = re.compile(r"(?:(\d+)d)?(?:(\d+)h)?(?:(\d+)m)?")
@@ -59,7 +62,7 @@ USAGE = [
     ("", "card usage by user, your allowance, claims, next bookings"),
     (
         "claim GB --for DUR [--from WHEN] [--detach] [--cpus N] [--mem GB] [-- CMD ...]",
-        "short-term memory, granted within minutes",
+        "short-term memory, granted within minutes, with CPU cores and RAM if you like",
     ),
     (
         "book GB --for DUR --from WHEN [--note TEXT] [--protect TEXT] [--cpus N] [--mem GB] [-- CMD ...]",
@@ -70,7 +73,7 @@ USAGE = [
     ("modify ID [--gb GB] [--for DUR]", "shrink your booking, or resize or extend your claim"),
     ("history [--user U] [--since DUR]", "past claims and bookings and how much they used"),
     ("wait [--exec] ID [-- CMD ...]", "block until claim or booking ID has its grant active, then run CMD"),
-    ("env [ID]", "print CUDA_VISIBLE_DEVICES for your running claims and bookings"),
+    ("env [ID]", "print CUDA_VISIBLE_DEVICES and DIBS_CPUS for your running claims and bookings"),
     ("approve ID [--reason TEXT]", "admins: approve a pending booking"),
     ("protected ID [--reason TEXT]", "admins: approve a pending booking with protection from VRAM slashing"),
     ("deny ID REASON", "admins: deny a pending booking"),
@@ -127,6 +130,9 @@ usage:
   {cli} claim GB --for DUR [--from WHEN] --detach [--cpus N] [--mem GB] -- CMD ...
       submits CMD as a Slurm batch job that starts once the grant is active,
       output in ~/{cli}-ID.log
+  {cli} claim GB --for DUR [--from WHEN] [--cpus N] [--mem GB] [-- CMD ...]
+      the first two forms with CPU cores and RAM beside the card memory. GB may be
+      0 for cores and RAM alone. CMD runs on the claimed CPUs
 
 Claims are granted in full while the card's pool has room. When it is short, the pool
 is split fairly per user over running bookings plus claims: your booking stays whole
@@ -139,13 +145,23 @@ Claims run for a limited time. Busy claims raise that limit for your later
 claims, while idle ones lower it. Your claim waste on the dashboard, from -1
 (best) to +1 (worst), shows where you stand. {cli} shows your current limit.
 
+Claimed cores and RAM are taken from Slurm, so no batch job gets them. Programs
+that somebody starts outside of Slurm are not stopped by a claim. N counts CPUs as
+Slurm does: threads, usually two per core. You get whole cores, {cli} prints them like
+"8 CPUs (4 cores): 2-5,18-21". Run your work on them: taskset -c 2-5,18-21 CMD.
+Card memory and cores start together or not at all: the claim is cancelled when one
+part is not free within a few minutes. Cores you leave unused for a while go back
+together with their RAM, after a mail. The card memory stays.
+
 options:
   GB            card memory to claim
   --for DUR     how long, cut to your current limit
   --from WHEN   start later instead of now
   --detach      run CMD as a batch job and return at once
-  --cpus N      CPUs of the batch job (default 4)
-  --mem GB      RAM of the batch job (default: the Slurm default)
+  --cpus N      CPUs (threads) to claim, rounded up to whole cores. With --detach
+                CPUs of the batch job (default 4)
+  --mem GB      RAM to claim, with one core if --cpus is not given. With --detach
+                RAM of the batch job (default: the Slurm default)
 
 formats:
 {GB_FMT}
@@ -154,6 +170,8 @@ formats:
 
 examples:
   {cli} claim 20 --for 3h
+  {cli} claim 20 --cpus 8 --mem 20 --for 3h
+  {cli} claim 0 --cpus 4 --mem 8 --for 2h
   {cli} claim 20 --for 3h -- python train.py --epochs 10
   {cli} claim 20 --for 3h --detach --cpus 8 -- python train.py
 
@@ -214,7 +232,8 @@ usage:
       start order, with GB granted / requested and the note. A pending booking
       that asks for protection from VRAM slashing shows "protect asked" and the
       reason, one approved with it shows "protected". On a box with several
-      cards CARD is the card of each, proposed for a pending booking
+      cards CARD is the card of each, proposed for a pending booking. CPUS and RAM
+      show what claims hold beside the card, with the CPU numbers
 
 example:
   {cli} bookings
@@ -227,7 +246,8 @@ CANCEL_HELP = """\
 
 usage:
   {cli} cancel ID
-      cancels claim or booking ID. Yours only, admins any.
+      cancels claim or booking ID. Yours only, admins any. The cores and RAM of
+      a claim go with it.
       A batch job running under it ends too.
 
 formats:
@@ -309,12 +329,13 @@ next: {cli} bookings lists the ids, {cli} env ID prints the card of one
 """
 
 ENV_HELP = """\
-{cli} env - print CUDA_VISIBLE_DEVICES for the cards of your running grants
+{cli} env - print the cards and CPUs of your running grants for a shell
 
 usage:
   {cli} env
       prints export CUDA_VISIBLE_DEVICES=GPU-... naming the cards of all your
-      running claims and bookings, for eval in a shell. Exits 1 with the reason
+      running claims and bookings, for eval in a shell. With claimed cores also
+      export DIBS_CPUS=2-5,18-21, a list for taskset -c. Exits 1 with the reason
       when you have none or their cards have no known device id
   {cli} env ID
       the same for claim or booking ID only, yours or not
@@ -325,6 +346,7 @@ formats:
 examples:
   eval "$({cli} env)"
   eval "$({cli} env 123)" && python train.py
+  eval "$({cli} env 123)" && taskset -c $DIBS_CPUS python train.py
 
 next: {cli} shows your claims and bookings, {cli} claim or book gets one
 """
@@ -787,6 +809,33 @@ def contexts(u):
     return ", ".join(parts) or "-"
 
 
+def cpus_text(cores):
+    """Claimed CPUs like 8 CPUs (4 cores): 2-5,18-21, the list only once it is known."""
+    text = f"{cores['cpus']} CPUs ({plural(cores['cores'], 'core')})"
+    return f"{text}: {cores['cpu_list']}" if cores["cpu_list"] else text
+
+
+def size_text(item):
+    """What an Item asks for, like 16.0 GB, 8 CPUs (4 cores) and 20 GB RAM."""
+    cores = item.get("cores")
+    parts = [f"{gbf(item['request_gb'])} GB"] if item["request_gb"] or not cores else []
+    if cores:
+        ram = f" and {cores['mem_gb']} GB RAM" if cores["mem_gb"] else ""
+        parts.append(cpus_text(dict(cores, cpu_list=None)) + ram)
+    return ", ".join(parts)
+
+
+def cores_cells(cores):
+    """The CPUS and RAM cells of a claim."""
+    if not cores:
+        return ["-", "-"]
+    where = cores["cpu_list"] or ("waiting" if cores["state"] == "waiting" else "")
+    return [
+        f"{cores['cpus']} ({where})" if where else cores["cpus"],
+        f"{cores['mem_gb']} GB" if cores["mem_gb"] else "-",
+    ]
+
+
 def card_label(card):
     """Block heading like GPU 1  NVIDIA GeForce RTX 2080 Ti."""
     return f"GPU {card['index']}  {clean(card['name'] or '')}".rstrip()
@@ -884,8 +933,13 @@ def render_cards(state, now):
 
 
 def render_running(state, now):
-    """Running claims and bookings with grant, request and state."""
-    rows = []
+    """Running claims and bookings with grant, request and state, and the cores of claims that hold some."""
+    with_cores = cores_by_claim(state)
+    rows = [
+        [c["id"], "claim", clean(c["user"]), "-", c["state"], fmt_at(c["end"], now)]
+        for c in with_cores.values()
+        if not c["card"]
+    ]
     for c in state["claims"]:
         st = c["state"]
         if st == "waiting" and c["active_at"]:
@@ -916,10 +970,12 @@ def render_running(state, now):
         )
     if not rows:
         return ["running claims and bookings: none"]
-    return [
-        "running claims and bookings",
-        *table(["ID", "KIND", "USER", "GB GRANT / REQUEST", "STATE", "ENDS"], rows, right={0, 3}),
-    ]
+    header = ["ID", "KIND", "USER", "GB GRANT / REQUEST", "STATE", "ENDS"]
+    if with_cores:
+        header[4:4] = ["CPUS", "RAM"]
+        for row in rows:
+            row[4:4] = cores_cells(with_cores.get(row[0]))
+    return ["running claims and bookings", *table(header, rows, right={0, 3})]
 
 
 def render_next(items, limit=NEXT_BOOKINGS):
@@ -950,10 +1006,11 @@ def render_bookings(items, cards=1):
     if not items:
         return ["no claims or bookings, running or upcoming"]
     running = ("running", "waiting", "active")
+    with_cores = any(i.get("cores") for i in items)
     ordered = sorted(items, key=lambda i: (i["state"] not in running, i["start"] or 0, i["id"]))
     rows = []
     for i in ordered:
-        amount = gbf(i["request_gb"])
+        amount = gbf(i["request_gb"] or None)
         if i["grant_gb"] is not None:
             amount = f"{gbf(i['grant_gb'])} / {amount}"
         user = f"{clean(i['user'])} (you)" if i["mine"] else clean(i["user"])
@@ -970,8 +1027,12 @@ def render_bookings(items, cards=1):
             fmt_time(i["end"]),
             "  ".join(x for x in (cmd, note, protect) if x),
         ]
+        if with_cores:
+            row[4:4] = cores_cells(i.get("cores"))
         rows.append(row[:4] + [card_cell(i["card"])] + row[4:] if cards > 1 else row)
     header = ["ID", "KIND", "USER", "GB", "STATE", "FROM", "UNTIL", "NOTE"]
+    if with_cores:
+        header[4:4] = ["CPUS", "RAM"]
     if cards > 1:
         return table(header[:4] + ["CARD"] + header[4:], rows, right={0, 3, 4})
     return table(header, rows, right={0, 3})
@@ -1025,7 +1086,7 @@ def render_history(data, cards=1):
 
 def describe(item):
     """One line for an API Item."""
-    amount = f"{gbf(item['request_gb'])} GB"
+    amount = size_text(item)
     if item["grant_gb"] is not None and item["grant_gb"] != item["request_gb"]:
         amount += f" ({gbf(item['grant_gb'])} GB granted now)"
     when = f"from {fmt_time(item['start'])} until {fmt_time(item['end'])} ({span(item['start'], item['end'])})"
@@ -1050,6 +1111,17 @@ def find_job(state, job_id):
     return None, None
 
 
+def cores_by_claim(state):
+    """{claim id: its cores and RAM}, without cores that belong to somebody else than the claim."""
+    owners = {c["id"]: c["user"] for c in state["claims"]}
+    return {c["id"]: c for c in state.get("cores", []) if owners.get(c["id"], c["user"]) == c["user"]}
+
+
+def find_cores(state, job_id):
+    """The cores and RAM of claim job_id, None without."""
+    return cores_by_claim(state).get(job_id)
+
+
 def find_item(api, job_id):
     for i in api.call("GET", "/bookings", **window(time.time()))["items"]:
         if i["id"] == job_id:
@@ -1065,12 +1137,20 @@ def staleness(state):
     return "stale" if state.get("stale") else None
 
 
-def job_status(api, job_id):
-    """(True, line, state) once job_id is active, (False, line, state) before, (None, None, None) if not listed."""
+def job_status(api, job_id, with_cores=False):
+    """With with_cores a claim that has lost its cores counts as not listed. (True, line, state) once job_id is active, (False, line, state) before, (None, None, None) if not listed."""
     state = api.call("GET", "/state")
     item = find_item(api, job_id)
     if item is None or item["state"] in ENDED:
         return None, None, None
+    cores = item.get("cores")
+    if with_cores and not cores:
+        return None, None, None
+    if cores and cores["state"] == "waiting":
+        line = f"claim {job_id} is waiting for {size_text(dict(item, request_gb=0))}"
+        return False, line + (f", now with {clean(cores['held_by'])}" if cores["held_by"] else ""), state
+    if cores and not item["request_gb"]:
+        return True, f"claim {job_id} is active: {cpus_text(cores)}", state
     if staleness(state):
         return False, f"watchdog data is stale or more than {STALE_S} s old, waiting for the watchdog", state
     kind, job = find_job(state, job_id)
@@ -1091,12 +1171,12 @@ def job_status(api, job_id):
     return False, f"{item['kind']} {job_id} is {item['state']}, starts {fmt_time(item['start'])}", state
 
 
-def wait_for(api, job_id, out, grace_until=0.0):
+def wait_for(api, job_id, out, grace_until=0.0, with_cores=False):
     """Poll until job_id is active and return the state then, or None once it is gone, riding out API outages."""
     last, missing = None, 0
     while True:
         try:
-            active, status, state = job_status(api, job_id)
+            active, status, state = job_status(api, job_id, with_cores)
         except Down as e:
             active, status = False, f"the dashboard service does not answer ({e}), still waiting"
         except Failed as e:
@@ -1130,9 +1210,12 @@ def child_env(state, job_id, cmd, out):
     """The environment for cmd under job_id, CUDA_VISIBLE_DEVICES naming its card when the box has several."""
     env = dict(os.environ)
     cards = state["cards"]
-    if len(cards) == 1:
-        return env
+    cores = find_cores(state, job_id)
+    if cores and cores["cpu_list"]:
+        env["DIBS_CPUS"] = cores["cpu_list"]
     kind, job = find_job(state, job_id)
+    if len(cards) == 1 or job is None:
+        return env
     card = card_of(state, job)
     if card is None:
         print(
@@ -1159,6 +1242,31 @@ def child_env(state, job_id, cmd, out):
     return env
 
 
+def cpu_numbers(text):
+    """The CPU numbers in a list like 2-5,18."""
+    out = set()
+    for part in text.split(","):
+        low, _, high = part.partition("-")
+        out |= set(range(int(low), int(high or low) + 1))
+    return out
+
+
+def use_claimed_cpus(state, job_id, cmd, out):
+    """Move this process to the CPUs of claim job_id, which cmd inherits."""
+    cores = find_cores(state, job_id)
+    if not cores:
+        return
+    if not cores["cpu_list"]:
+        print(f"the CPUs of claim {job_id} are unknown, {cmd[0]} runs on any", file=out, flush=True)
+        return
+    try:
+        os.sched_setaffinity(0, cpu_numbers(cores["cpu_list"]))
+    except OSError as e:
+        print(f"{cmd[0]} runs on any CPU, not on {cores['cpu_list']}: {reason(e)}", file=out, flush=True)
+        return
+    print(f"{cmd[0]} runs on {cpus_text(cores)}", file=out, flush=True)
+
+
 def run_child(cmd, env):
     """Run cmd here with env, forward SIGINT/SIGTERM/SIGHUP sent by a process, return its exit status."""
     sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGCHLD}
@@ -1183,11 +1291,13 @@ def exit_on_signal(signum, frame):
     raise SystemExit(128 + signum)
 
 
-def cancel_quietly(api, job_id):
+def cancel_quietly(api, job_id, maybe_gone=False):
     try:
         api.call("DELETE", f"/claims/{job_id}")
         msg = f"claim {job_id} cancelled"
     except Failed as e:
+        if maybe_gone and e.status == 404:
+            return
         msg = f"claim {job_id} not cancelled: {e}"
     except Down as e:
         msg = (
@@ -1207,23 +1317,35 @@ def job_body(args, cmd, batch, now):
     if batch:
         body["command"] = cmd
         body["cwd"] = os.getcwd()
-        if args.cpus:
-            body["cpus"] = args.cpus
-        if args.mem:
-            body["mem_gb"] = args.mem
+    if args.cpus:
+        body["cpus"] = args.cpus
+    if args.mem:
+        body["mem_gb"] = args.mem
     return body
 
 
-def whole(value):
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+def wants_cores(args, cmd):
+    """Whether a claim holds cores and RAM itself instead of a batch job."""
+    return args.verb == "claim" and not (cmd and args.detach) and bool(args.cpus or args.mem)
 
 
-def plan_numbers(plan):
+def whole(value, low=1):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= low
+
+
+def plan_cores(plan):
+    """(cpus, GB of RAM) of the plan answer for a claim with cores."""
+    if not isinstance(plan, dict) or not whole(plan.get("cpus")) or not whole(plan.get("mem_gb"), 0):
+        raise Failed(0, "the API planned no cores, nothing was submitted")
+    return plan.pop("cpus"), plan.pop("mem_gb")
+
+
+def plan_numbers(plan, least_gb=1):
     """(gb, minutes, begin_s) of a plan answer, the only values taken from the API."""
     if (
         not isinstance(plan, dict)
         or set(plan) != {"gb", "minutes", "begin_s"}
-        or not whole(plan["gb"])
+        or not whole(plan["gb"], least_gb)
         or not whole(plan["minutes"])
         or not (plan["begin_s"] is None or whole(plan["begin_s"]))
     ):
@@ -1231,7 +1353,9 @@ def plan_numbers(plan):
     return plan["gb"], plan["minutes"], plan["begin_s"]
 
 
-def sbatch_argv(home, kind, gb, minutes, begin=None, command=None, cwd=None, cpus=None, mem_gb=None, cli="dibs"):
+def sbatch_argv(
+    home, kind, gb, minutes, begin=None, command=None, cwd=None, cpus=None, mem_gb=None, cli="dibs", held=False
+):
     """The sbatch command line for a claim or booking."""
     argv = [
         os.environ.get("DIBS_SBATCH") or SBATCH,
@@ -1239,12 +1363,14 @@ def sbatch_argv(home, kind, gb, minutes, begin=None, command=None, cwd=None, cpu
         "-p",
         PARTITION[kind],
         "-J",
-        JOB_NAME[kind],
+        CARD_PART if held else JOB_NAME[kind],
         f"--comment=gpu:{gb}" if kind == "claim" else f"--gres=shard:{gb}",
         f"--time={minutes}",
     ]
     if begin:
         argv.append(f"--begin={begin}")
+    if held:
+        argv.append("--hold")
     if not command:
         return argv + [
             "--cpus-per-task=1",
@@ -1265,6 +1391,26 @@ def sbatch_argv(home, kind, gb, minutes, begin=None, command=None, cwd=None, cpu
     ]
 
 
+def cores_argv(minutes, begin, cpus, mem_gb, of=None):
+    """The sbatch command line that holds cores and RAM for a claim, of its card job if it has one."""
+    return [
+        os.environ.get("DIBS_SBATCH") or SBATCH,
+        "--parsable",
+        "-p",
+        PARTITION["claim"],
+        "-J",
+        "cpu-claim",
+        f"--comment=cpu:{cpus}" + (f" mem:{mem_gb}" if mem_gb else "") + (f" of:{of}" if of else ""),
+        f"--time={minutes}",
+        *([f"--begin={begin}"] if begin else []),
+        f"--cpus-per-task={cpus}",
+        f"--mem={f'{mem_gb}G' if mem_gb else '100M'}",
+        "--output=/dev/null",
+        "--export=NONE",
+        "--wrap=exec sleep infinity",
+    ]
+
+
 @contextlib.contextmanager
 def deferred_signals():
     """Hold SIGINT, SIGTERM and SIGHUP until the block ends, then deliver the first one."""
@@ -1280,26 +1426,52 @@ def deferred_signals():
             signal.raise_signal(got[0])
 
 
-def sbatch(api, kind, body):
-    """Have the API plan the job, submit it with sbatch as the caller, return the job id."""
-    size, minutes, begin_s = plan_numbers(api.call("POST", f"/{kind}s", dict(body, plan=True)))
+def sbatch(api, kind, body, cores=False):
+    """Have the API plan the job, submit it with sbatch as the caller, return the claim or booking id.
+
+    With cores a second job holds the cores and RAM of a claim. The card job is held until the API joins both.
+    """
+    plan = api.call("POST", f"/{kind}s", dict(body, plan=True))
+    cpus, mem_gb = plan_cores(plan) if cores else (body.get("cpus"), body.get("mem_gb"))
+    size, minutes, begin_s = plan_numbers(plan, 0 if cores and not body["gb"] else 1)
     if kind == "claim" and minutes * 60 < parse_dur(body["for"]):
         print(
             f"note: your claims run at most {fmt_dur(minutes * 60)} right now, --for {body['for']} was cut to that",
             file=sys.stderr,
         )
-    argv = sbatch_argv(
-        pwd.getpwuid(os.getuid()).pw_dir,
-        kind,
-        size,
-        minutes,
-        f"now+{begin_s}" if begin_s else None,
-        body.get("command"),
-        body.get("cwd"),
-        body.get("cpus"),
-        body.get("mem_gb"),
-        CLI,
-    )
+    if cores and body.get("cpus") and cpus != body["cpus"]:
+        print(f"note: CPUs are threads and come as whole cores, you get {cpus} of them", file=sys.stderr)
+    begin = f"now+{begin_s}" if begin_s else None
+    job_id = None
+    if size:
+        job_id = run_sbatch(
+            sbatch_argv(
+                pwd.getpwuid(os.getuid()).pw_dir,
+                kind,
+                size,
+                minutes,
+                begin,
+                body.get("command"),
+                body.get("cwd"),
+                cpus,
+                mem_gb,
+                CLI,
+                cores,
+            )
+        )
+    if not cores:
+        return job_id
+    try:
+        cores_id = run_sbatch(cores_argv(minutes, begin, cpus, mem_gb, job_id))
+    except Failed:
+        if job_id is not None:
+            cancel_quietly(api, job_id)
+        raise
+    return job_id or cores_id
+
+
+def run_sbatch(argv):
+    """The job id that sbatch prints."""
     try:
         proc = subprocess.run(
             argv,
@@ -1348,17 +1520,19 @@ def run_claimed(api, args, cmd):
     job_id = None
     try:
         with deferred_signals():
-            job_id = sbatch(api, "claim", job_body(args, cmd, False, time.time()))
+            job_id = sbatch(api, "claim", job_body(args, cmd, False, time.time()), wants_cores(args, cmd))
             try:
                 item = register(api, job_id, "claim")
             except Unregistered as e:
                 print(f"{CLI} claim: job {job_id} was submitted but not registered: {e.cause}", file=sys.stderr)
                 return 1
             print(describe(item), file=sys.stderr, flush=True)
-        state = wait_for(api, job_id, sys.stderr, grace_until=(item["start"] or 0) + 30)
+        state = wait_for(api, job_id, sys.stderr, (item["start"] or 0) + 30, wants_cores(args, cmd))
         if state is None:
             return 1
-        return run_child(cmd, child_env(state, job_id, cmd, sys.stderr))
+        env = child_env(state, job_id, cmd, sys.stderr)
+        use_claimed_cpus(state, job_id, cmd, sys.stderr)
+        return run_child(cmd, env)
     except KeyboardInterrupt:
         return 130
     except OSError:
@@ -1456,9 +1630,67 @@ def placement(api, item, booking):
     return [f"card: {card_name(cards[card])}{moves}", f"export CUDA_VISIBLE_DEVICES={uuid}"]
 
 
+def wait_for_cores(api, job_id):
+    """(cores, last status line) once the cores of claim job_id are there, the cores None once the claim is gone."""
+    last, quiet_until = None, time.time() + CORES_QUIET_S
+    while True:
+        item = find_item(api, job_id)
+        if item is None or item["state"] in ENDED:
+            return None, last
+        if item["cores"] is None or item["cores"]["state"] == "active":
+            return item["cores"], last
+        line = job_status(api, job_id)[1] if time.time() >= quiet_until else None
+        if line is not None and line != last:
+            print(f"{line}. Ctrl-C cancels the claim", file=sys.stderr, flush=True)
+            last = line
+        time.sleep(POLL_S / 4 if last is None else POLL_S)
+
+
+def claim_cores(api, args):
+    """A claim with cores and without a command, cancelled as a whole unless all of it starts."""
+    signal.signal(signal.SIGTERM, exit_on_signal)
+    signal.signal(signal.SIGHUP, exit_on_signal)
+    job_id, done, gone = None, False, False
+    try:
+        with deferred_signals():
+            job_id = sbatch(api, "claim", job_body(args, None, False, time.time()), True)
+            item = register(api, job_id, "claim")
+            print(describe(item), flush=True)
+        if item["start"] is None or item["start"] <= time.time() + CORES_SOON_S:
+            cores, last = wait_for_cores(api, job_id)
+            if cores is None:
+                print(
+                    f"{CLI} claim: claim {job_id} did not start and is cancelled as a whole"
+                    + (f". Last: {last}" if last else ""),
+                    file=sys.stderr,
+                )
+                gone = True
+                return 1
+            print(cpus_text(cores))
+            if cores["cpu_list"]:
+                print(f"run your work on them: taskset -c {cores['cpu_list']} CMD")
+        else:
+            print(f"{CLI} env {job_id} prints the CPUs once the claim has started")
+        done = True
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if job_id is not None and not done:
+            cancel_quietly(api, job_id, gone)
+    if item["request_gb"]:
+        for line in placement(api, item, False):
+            print(line)
+        print(f"next: {CLI} wait {job_id} blocks until the grant is active, {CLI} cancel {job_id} ends it early")
+    else:
+        print(f"next: {CLI} env {job_id} prints the CPUs for scripts, {CLI} cancel {job_id} ends it early")
+    return 0
+
+
 def cmd_claim(api, args, cmd):
     if cmd and not args.detach:
         return run_claimed(api, args, cmd)
+    if wants_cores(args, cmd):
+        return claim_cores(api, args)
     with deferred_signals():
         job_id = sbatch(api, "claim", job_body(args, cmd, bool(cmd), time.time()))
         item = register(api, job_id, "claim", command=cmd)
@@ -1555,6 +1787,7 @@ def cmd_wait(api, args, cmd):
     if not cmd:
         return 0
     env = child_env(state, args.id, cmd, sys.stdout)
+    use_claimed_cpus(state, args.id, cmd, sys.stdout)
     sys.stdout.flush()
     sys.stderr.flush()
     try:
@@ -1570,7 +1803,8 @@ def cmd_env(api, args, cmd):
         me = state["me"]["user"]
         jobs = [("claim", c) for c in state["claims"] if c["user"] == me]
         jobs += [("booking", b) for b in state["bookings"] if b["user"] == me and b["state"] == "running"]
-        if not jobs:
+        cores = [c for c in cores_by_claim(state).values() if c["user"] == me and c["state"] == "active"]
+        if not jobs and not cores:
             print(
                 f"{CLI} env: you have no running claims or bookings, {CLI} claim or book gets one, "
                 f"{CLI} bookings lists upcoming ones",
@@ -1579,14 +1813,15 @@ def cmd_env(api, args, cmd):
             return 1
     else:
         kind, job = find_job(state, args.id)
-        if job is None:
+        cores = [c for c in [find_cores(state, args.id)] if c and c["state"] == "active"]
+        if job is None and not cores:
             print(
                 f"{CLI} env: job {args.id} is not running (pending, upcoming, ended, or never existed), "
                 f"{CLI} bookings lists the ids",
                 file=sys.stderr,
             )
             return 1
-        jobs = [(kind, job)]
+        jobs = [(kind, job)] if job else []
     uuids = []
     for kind, job in jobs:
         card = card_of(state, job)
@@ -1602,10 +1837,14 @@ def cmd_env(api, args, cmd):
             )
         elif state["cards"][card]["uuid"] not in uuids:
             uuids.append(state["cards"][card]["uuid"])
-    if not uuids:
+    cpus = [c["cpu_list"] for c in cores if c["cpu_list"]]
+    if not uuids and not cpus:
         print(f"{CLI} env: nothing to print, leave CUDA_VISIBLE_DEVICES as it is", file=sys.stderr)
         return 1
-    print(f"export CUDA_VISIBLE_DEVICES={','.join(uuids)}")
+    if uuids:
+        print(f"export CUDA_VISIBLE_DEVICES={','.join(uuids)}")
+    if cpus:
+        print(f"export DIBS_CPUS={','.join(cpus)}")
     return 0
 
 
@@ -1648,7 +1887,7 @@ def conflict_text(c, window, planned):
         c["action"]
     ]
     return (
-        f"  {c['kind']} {c['id']} ({clean(c['user'])}): {gbf(c['request_gb'])} GB from {fmt_time(c['start'])} "
+        f"  {c['kind']} {c['id']} ({clean(c['user'])}): {size_text(c)} from {fmt_time(c['start'])} "
         f"until {fmt_time(c['end'])} ({span(c['start'], c['end'])}), {'would be ' if planned else ''}{action}"
     )
 
@@ -1799,6 +2038,11 @@ def positive(what, example):
     return typed(conv)
 
 
+def claim_gb(text):
+    """GB of card memory of a claim, 0 for cores and RAM alone."""
+    return 0 if text == "0" else positive("a number of GB", 40)(text)
+
+
 def checked(parse):
     def conv(text):
         parse(text)
@@ -1851,7 +2095,7 @@ def build():
     when_arg = checked(lambda s: parse_when(s, time.time()))
     for name in ("claim", "book"):
         p = subs[name]
-        p.add_argument("gb", metavar="GB", type=gb_arg)
+        p.add_argument("gb", metavar="GB", type=claim_gb if name == "claim" else gb_arg)
         p.add_argument("--for", dest="duration", metavar="DUR", required=True, type=dur_arg)
         p.add_argument("--from", dest="start", metavar="WHEN", required=name == "book", type=when_arg)
         p.add_argument("--cpus", metavar="N", type=positive("a CPU count", 8))
@@ -1919,8 +2163,10 @@ def parse(argv, interactive=None):
     if args.verb == "claim" and args.detach and not cmd:
         p.error("--detach needs a command after --")
     batch = bool(cmd) and (args.verb == "book" or args.detach)
-    if (args.cpus or args.mem) and not batch:
-        p.error("--cpus and --mem size a batch job, they need a command after -- (and --detach for a claim)")
+    if args.verb == "book" and (args.cpus or args.mem) and not batch:
+        p.error("--cpus and --mem size the batch job of a booking, they need a command after --")
+    if args.gb == 0 and (args.detach or not (args.cpus or args.mem)):
+        p.error("0 GB claims cores and RAM alone: give --cpus, --mem or both, and no --detach")
     if args.verb == "book":
         if args.note is not None and not args.note.strip():
             p.error("--note must say what the booking is for")

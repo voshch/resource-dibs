@@ -7,6 +7,10 @@ what each user holds, what active claims keep free and what is on loan: the part
 the larger of the user's share and claims. A new claim is admitted or refused once. When RAM is short for
 it, the user with the largest loan would lose the smallest program that covers it. This
 version only decides: planned programs count as gone, nothing on the box changes.
+
+A claim of cores is a Slurm job in commons with the comment cpu:N [mem:N] [of:CLAIM]. Its RAM counts like
+that of any RAM claim. For its CPUs the state names since when their owner has not used them, and the
+dashboard gives those back.
 """
 
 import argparse
@@ -49,6 +53,11 @@ IDLE_BELOW = 0.1
 IDLE_END_S = 1800
 STATE_EVERY_S = 5
 CPU_WINDOW_S = 10
+CORES_EVERY_S = 10
+CORES_GAP_S = 30
+CORES_WINDOW_S = 60
+CORES_UNUSED = 0.05
+CORES_UNUSED_MAX = 0.5
 SAVE_EVERY_S = 30
 FITS = 2
 PAUSE_MIN_S = 2
@@ -60,9 +69,11 @@ INIT_MAX = 100 * MIB
 STOPS_KEEP_S = 86400
 STOPS_KEEP = 200
 CLAIM_RE = re.compile(r"mem:([1-9][0-9]{0,5})(?: gpu:([1-9][0-9]{0,5})(?:@([0-9]{1,3}))?)?")
+CORES_RE = re.compile(r"cpu:([1-9][0-9]{0,3})(?: mem:([1-9][0-9]{0,5}))?(?: of:([1-9][0-9]{0,9}))?")
 GPU_RE = re.compile(r"gpu:([0-9]+)(?:@([0-9]+))?")
 SLICE_RE = re.compile(r"user-([0-9]+)\.slice")
 CONTAINER_RE = re.compile(r"(?:^|.*/)(?:libpod-)?([0-9a-f]{64})(?:\.scope)?(?=/|$)")
+IN_CONTAINER_RE = re.compile(r"[0-9a-f]{64}")
 SERVICE_RE = re.compile(r"user@[0-9]+\.service/(?:[^/]+\.slice/)*[^/]+\.service(?=/|$)")
 MANAGER_RE = re.compile(r"user@[0-9]+\.service/(?:init\.scope|session\.slice)(?:/|$)")
 OWN_SCOPE_RE = re.compile(r"(?:^|/)dibs-[0-9]+\.scope(?:/|$)")
@@ -89,7 +100,7 @@ SHARED_DIRS = ("/tmp", "/tmp/shared", "/dev/shm")
 
 Mem = namedtuple("Mem", "core current low shmem")
 Reading = namedtuple("Reading", "total cap current slices rest guarded")
-Row = namedtuple("Row", "id user part mem gpu card start end")
+Row = namedtuple("Row", "id user part mem gpu card start end cpus of", defaults=(None, None))
 Proc = namedtuple("Proc", "pid ppid uid comm start rss est ns cgroup exempt")
 Mount = namedtuple("Mount", "path dev root kind")
 Settings = namedtuple(
@@ -108,6 +119,8 @@ class Claim:
     user: str
     size: int
     gpu: int | None = None
+    of: int | None = None
+    slurm: bool = False
     state: str = "waiting"
     first: float = 0.0
     start: float | None = None
@@ -346,6 +359,29 @@ def cpu_block(old, new, pool=None):
     }
 
 
+def add_cpu_claims(block, rows):
+    """Add the claimed CPUs of rows to a CPU block: every claim, the sum per user, and what nobody uses of them."""
+    claims = [
+        {
+            "id": r.of or r.id,
+            "user": r.user,
+            "state": "active",
+            "size_milli": r.cpus * 1000,
+            "start": r.start,
+            "end": r.end,
+        }
+        for r in rows
+    ]
+    sums = collections.Counter()
+    for c in claims:
+        sums[c["user"]] += c["size_milli"]
+    users = {u: dict(block["users"].get(u, {"used_milli": 0})) for u in sorted({*block["users"], *sums})}
+    for u, n in sums.items():
+        users[u]["claims_milli"] = n
+    unused = sum(max(0, n - users[u]["used_milli"]) for u, n in sums.items())
+    return dict(block, users=users, claims=claims, unused_milli=unused)
+
+
 def slurm_number(value):
     """A Slurm JSON number object as a number, None when unset, infinite or zero."""
     if isinstance(value, dict):
@@ -368,12 +404,23 @@ def parse_comment(text):
     return None
 
 
+def parse_cores(text):
+    """(GB of RAM or None, card claim or None) of the comment of a claim of cores, None for any other text."""
+    m = CORES_RE.fullmatch(text)
+    return tuple(None if v is None else int(v) for v in m.groups()[1:]) if m else None
+
+
 def parse_squeue(text):
     """[Row] of the running jobs in `squeue --json -a`."""
     jobs = json.loads(text)["jobs"]
     if not isinstance(jobs, list):
         raise ValueError("jobs is not a list")
     rows = []
+    cards = {
+        (j.get("job_id"), j.get("user_name"))
+        for j in jobs
+        if j.get("partition") == "commons" and isinstance(j.get("comment"), str) and GPU_RE.fullmatch(j["comment"])
+    }
     for j in jobs:
         jid, user, states = j.get("job_id"), j.get("user_name"), j.get("job_state")
         if type(jid) is not int or not isinstance(user, str) or not user or not isinstance(states, list):
@@ -382,6 +429,11 @@ def parse_squeue(text):
             continue
         comment = j.get("comment")
         mem, gpu, card = (parse_comment(comment) if isinstance(comment, str) else None) or (None, None, None)
+        cores = parse_cores(comment) if isinstance(comment, str) and j.get("partition") == "commons" else None
+        cpus = of = None
+        if cores:
+            (mem, of), cpus = cores, slurm_number(j.get("cpus")) or 0
+            of = of if (of, user) in cards else None
         rows.append(
             Row(
                 jid,
@@ -392,9 +444,147 @@ def parse_squeue(text):
                 card,
                 slurm_number(j.get("start_time")),
                 slurm_number(j.get("end_time")),
+                cpus,
+                of,
             )
         )
     return rows
+
+
+# ---- who uses the CPUs of a claim ----
+
+
+def cpu_numbers(text):
+    """The CPU numbers in a list like 2-5,18."""
+    out = set()
+    for part in text.strip().split(","):
+        low, _, high = part.partition("-")
+        out |= set(range(int(low), int(high or low) + 1))
+    return out
+
+
+def job_cpus(cgroup_root, jid, count):
+    """The CPUs a running job is confined to, None when its cgroup does not show count of them."""
+    base = os.path.join(cgroup_root, "system.slice")
+    for scope in os.listdir(base):
+        if scope.endswith("slurmstepd.scope"):
+            try:
+                cpus = cpu_numbers(slurp(os.path.join(base, scope, f"job_{jid}", "cpuset.cpus.effective")))
+            except (OSError, ValueError):
+                continue
+            if len(cpus) == count:
+                return cpus
+    return None
+
+
+def thread_ticks(text):
+    """(CPU ticks used, last CPU) from the stat of a thread."""
+    f = text.rsplit(")", 1)[1].split()
+    return int(f[11]) + int(f[12]), int(f[36])
+
+
+def read_cpu_ticks(proc_root):
+    """{CPU: ticks it was busy so far}."""
+    out = {}
+    for line in slurp(f"{proc_root}/stat").splitlines():
+        m = re.match(r"cpu([0-9]+) ", line)
+        if m:
+            ticks = [int(v) for v in line.split()[1:9]]
+            out[int(m.group(1))] = sum(ticks) - ticks[3] - ticks[4]
+    return out
+
+
+def cpu_owner(proc_root, pid, ranges):
+    """(login a process counts for, whether it runs in a user slice).
+
+    The login is "" for the system and None when nobody can tell, like root in a container.
+    """
+    uid = int(re.search(r"^Uid:\s+(\d+)", slurp(f"{proc_root}/{pid}/status"), re.M).group(1))
+    cgroup = slurp(f"{proc_root}/{pid}/cgroup").strip().rpartition(":")[2]
+    m = SLICE_RE.search(cgroup)
+    owner = owner_name(uid, ranges) or (login_name(int(m.group(1))) if m else None)
+    if owner is None and uid < FIRST_UID and not IN_CONTAINER_RE.search(cgroup):
+        owner = ""
+    return owner, m is not None
+
+
+class CpuUse:
+    """Where the threads of everybody run, read every CORES_EVERY_S while somebody claims cores."""
+
+    def __init__(self, cgroup_root, proc_root, users):
+        self.cgroup_root, self.proc_root, self.users = cgroup_root, proc_root, users
+        self.last = None
+        self.procs = {}
+        self.rounds = {}
+        self.since = {}
+
+    def forget(self):
+        """Start every measurement again."""
+        self.last, self.procs, self.rounds, self.since = None, {}, {}, {}
+
+    def read_threads(self, ranges):
+        """[(owner, in a user slice, CPU, ticks)] that every thread used since the last call, all known from then on."""
+        out, seen = [], {}
+        for pid in filter(str.isdigit, os.listdir(self.proc_root)):
+            try:
+                fields = slurp(f"{self.proc_root}/{pid}/stat").rsplit(")", 1)[1].split()
+                start, total = int(fields[19]), int(fields[11]) + int(fields[12])
+                old = self.procs.get(pid)
+                if old and old[0] == start and old[1] == total:
+                    seen[pid] = old
+                    continue
+                known = old[2] if old and old[0] == start else {}
+                owner, inside = cpu_owner(self.proc_root, pid, ranges)
+                threads = {}
+                for tid in os.listdir(f"{self.proc_root}/{pid}/task"):
+                    try:
+                        ticks, cpu = thread_ticks(slurp(f"{self.proc_root}/{pid}/task/{tid}/stat"))
+                    except (OSError, IndexError):
+                        continue
+                    threads[tid] = ticks
+                    out.append((owner, inside, cpu, ticks - known.get(tid, 0)))
+                seen[pid] = (start, total, threads)
+            except (OSError, IndexError, ValueError, AttributeError):
+                continue
+        self.procs = seen
+        return out
+
+    def look(self, claims, now, mono):
+        """{job: unused since or None} for claims {job: (login, CPUs or None)}."""
+        ranges = subuid_ranges()
+        busy, slices = read_cpu_ticks(self.proc_root), read_cpu(self.cgroup_root, self.users)
+        threads = self.read_threads(ranges)
+        last, self.last = self.last, (mono, busy, slices)
+        if last is None or mono - last[0] > CORES_GAP_S:
+            self.rounds, self.since = {}, {}
+            return dict.fromkeys(claims)
+        spent = mono - last[0]
+        for job, (user, cpus) in claims.items():
+            if not cpus or not cpus <= busy.keys():
+                self.rounds.pop(job, None)
+                self.since.pop(job, None)
+                continue
+            there = {"own": 0, "others": 0}
+            for owner, _, cpu, ticks in threads:
+                if cpu in cpus:
+                    there["own" if owner in (user, None) else "others"] += ticks
+            ran = sum(ticks for owner, inside, _, ticks in threads if inside and owner == user) / CLK_TCK
+            ended = max(0.0, (slices.get(user, 0) - last[2].get(user, 0)) / 1e6 - ran)
+            room = (sum(busy[c] - last[1].get(c, 0) for c in cpus) - there["own"] - there["others"]) / CLK_TCK
+            used = there["own"] / CLK_TCK + min(ended, max(0.0, room))
+            rounds = self.rounds.setdefault(job, collections.deque())
+            rounds.append((now - spent, mono, spent, used))
+            while rounds[0][1] <= mono - CORES_WINDOW_S:
+                rounds.popleft()
+            busy_cpus = sum(r[3] for r in rounds) / sum(r[2] for r in rounds)
+            if busy_cpus >= min(CORES_UNUSED * len(cpus), CORES_UNUSED_MAX):
+                self.since.pop(job, None)
+            else:
+                self.since.setdefault(job, rounds[0][0])
+        for kept in (self.rounds, self.since):
+            for job in kept.keys() - claims.keys():
+                del kept[job]
+        return {job: self.since.get(job) for job in claims}
 
 
 def job_memory(cgroup_root, ids):
@@ -843,7 +1033,7 @@ class Watcher:
         self.caps = collections.deque()
         self.files, self.mounts = {}, []
         self.rows, self.good_queue, self.jobs = [], None, {}
-        self.next = dict.fromkeys(("queue", "files", "status", "state", "save", "sample"), 0.0)
+        self.next = dict.fromkeys(("queue", "files", "status", "state", "save", "sample", "cores"), 0.0)
         self.scan_doc = None
         self.defend = {"next": 0.0, "pause": 0.0, "told": False}
         self.holds = set()
@@ -856,6 +1046,8 @@ class Watcher:
         self.log_file = None
         self.cpu = None
         self.cpus = collections.deque()
+        self.use = CpuUse(a.cgroup_root, a.proc_root, a.slice)
+        self.unused = {}
         if a.out:
             self.keep, fresh = load_persist(self.persist_path, boot)
             self.log_file = open(os.path.join(a.out, "decisions.jsonl"), "a", buffering=1)
@@ -1035,7 +1227,7 @@ class Watcher:
 
     def loan_jobs(self):
         """Running commons jobs that are neither a claim nor a booking."""
-        return [r for r in self.rows if r.part == "commons" and r.mem is None and r.gpu is None]
+        return [r for r in self.rows if r.part == "commons" and r.mem is None and r.gpu is None and r.cpus is None]
 
     def counted_jobs(self):
         """Running commons jobs whose memory counts for their owner: all but claims of GPU memory alone."""
@@ -1144,7 +1336,9 @@ class Watcher:
 
     def admit(self, row, now):
         size = row.mem * GIB
-        c = Claim(row.id, row.user, size, row.gpu, first=now, start=row.start, end=row.end)
+        c = Claim(
+            row.id, row.user, size, row.gpu, row.of, row.cpus is not None, first=now, start=row.start, end=row.end
+        )
         try:
             regular = login_name(pwd.getpwnam(row.user).pw_uid) is not None
         except KeyError:
@@ -1152,7 +1346,9 @@ class Watcher:
         ok, reason, largest = (
             admission(c, self.view_with, self.claims, self.cfg) if regular else (False, "not a user account", 0)
         )
-        c.state, c.reason = "waiting" if ok else "refused", reason
+        if c.slurm:
+            ok, reason = True, "held by Slurm"
+        c.state, c.reason = ("active" if c.slurm else "waiting") if ok else "refused", reason
         self.claims.append(c)
         others = [x for x in self.claims if x.state == "waiting" and x is not c]
         self.count(others)
@@ -1382,6 +1578,8 @@ class Watcher:
         if reading.guarded and age <= STALE_S:
             self.start_waiting(now)
         self.note_idle(now)
+        if self.a.log and self.due("cores", mono, CORES_EVERY_S):
+            self.look_at_cores(now, mono)
         return True
 
     def overview(self):
@@ -1483,6 +1681,27 @@ class Watcher:
             },
         }
 
+    def look_at_cores(self, now, mono):
+        """Find claimed CPUs their owners do not use, starting again when the queue or the use is unreadable."""
+        rows = [r for r in self.rows if r.cpus is not None]
+        if not rows or self.good_queue is None or mono - self.good_queue > STALE_S:
+            self.use.forget()
+            self.unused = {}
+            return
+        try:
+            claims = {r.id: (r.user, job_cpus(self.a.cgroup_root, r.id, r.cpus)) for r in rows}
+            unused = self.reader.call(self.use.look, claims, now, mono, timeout=CORES_EVERY_S)
+        except (OSError, ValueError, IndexError) as e:
+            log.warning("cannot read who uses the claimed cores: %s", e)
+            self.use = CpuUse(self.a.cgroup_root, self.a.proc_root, self.a.slice)
+            self.unused = {}
+            return
+        for r in rows:
+            began = unused[r.id]
+            if (began is None) != (self.unused.get(r.id) is None):
+                self.event("cores unused" if began else "cores used", claim=r.of or r.id, job=r.id, user=r.user)
+        self.unused = unused
+
     def cpu_now(self, mono):
         """The CPU block over the last CPU_WINDOW_S, None right after the start or when it cannot be read."""
         try:
@@ -1500,6 +1719,9 @@ class Watcher:
     def state_doc(self, now, mono):
         """The state of docs/hooks.md, with what users really hold and use."""
         cpu = self.cpu_now(mono)
+        claimed = [r for r in self.rows if r.cpus]
+        if cpu and claimed:
+            cpu = add_cpu_claims(cpu, claimed)
         r, cfg = self.reading, self.cfg
         active = [c for c in self.claims if c.state == "active"]
         v = view_of(r, r.cap, self.files, self.job_totals(), active, {}, cfg)
@@ -1516,6 +1738,7 @@ class Watcher:
             }
         return {
             "ts": now,
+            "cores": [{"job": j, "idle_since": since} for j, since in sorted(self.unused.items())],
             **({"cpu": cpu} if cpu else {}),
             "ram": {
                 "mode": "log",
@@ -1531,9 +1754,9 @@ class Watcher:
                 "users": users,
                 "claims": [
                     {
-                        "id": c.id,
+                        "id": c.of or c.id,
                         "user": c.user,
-                        "state": "trial" if c.state == "active" else "waiting",
+                        "state": "waiting" if c.state != "active" else "active" if c.slurm else "trial",
                         "size_mib": mib(c.size),
                         "used_mib": mib(c.used),
                         "gpu_mib": None if c.gpu is None else c.gpu * 1024,

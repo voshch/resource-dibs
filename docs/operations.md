@@ -54,6 +54,19 @@ machine, with made-up CPUs, holds them instead:
 nodes. A claim submitted while a batch job waits for CPUs starts with the next backfill
 round, up to 30 s later.
 
+## Claims of cores
+
+Claims with `--cpus` or `--mem` need `SelectType=select/cons_tres` with
+`SelectTypeParameters=CR_Core_Memory` in `slurm.conf`, and `ConstrainCores=yes` in
+`cgroup.conf`, which is where dibs reads the CPUs of a claim.
+
+To take unused cores back, run `systemctl enable --now dibs-ram`.
+
+Keep CPUs of the system out of Slurm with `CpuSpecList` on the line of the real node.
+It takes Slurm's own numbers, which count the threads of a core one after the other. On a
+box where `/sys/devices/system/cpu/cpu0/topology/thread_siblings_list` says `0,16`, CPUs 0
+and 16 are `CpuSpecList=0,1`. `scontrol show node` lists them as `CPUSpecList`.
+
 ## Heartbeat to a second machine
 
 Local uptime checks cannot tell a dead machine from one that only lost its database.

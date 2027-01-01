@@ -21,7 +21,8 @@ ignored.
   are not named `dibs-users` and `dibs-admins`, `admin_users` when a person is admin
   without being in the group, `dashboard_url`, and `disks`. Over Tailscale also
   `tailscale`, `logins` and `admin_tags`.
-- **`submit.conf`:** every key but `cli_name`, `placeholder_node` and `claims_open_max`.
+- **`submit.conf`:** every key but `cli_name`, `placeholder_node`, `claims_open_max`, `claims_cpus_max`,
+  `claims_mem_max_gb` and `active_users`.
   The others have no default.
 - **`watchdog.env`:** `--card` once per card. `--notify-command` when people should
   get mail.
@@ -75,7 +76,10 @@ keys, minutes in `_min`, hours in `_h` and MiB in `_mib`.
 | `disks` | `["/"]` | Paths whose filesystems are summed into the disk figure of the page and of `push`. A filesystem counts once |
 | `rollup_min` | `5` | Minutes of one usage sample, for GB-hours and claim waste. Must equal `--rollup-min` of the watchdog |
 | `lead_hint_h` | `24` | Hours ahead named in the mail about a booking nobody approved in time. Only a hint |
-| `loop_s` | `30` | Seconds between rounds of the background loop: inbox, unapproved bookings, announcements, claim placement, push |
+| `loop_s` | `30` | Seconds between rounds of the background loop: inbox, unapproved bookings, announcements, claim placement, cores of claims, push |
+| `cores_wait_s` | `300` | Seconds until a claim with cores is cancelled when its cores or its card part have not started |
+| `cores_idle_min` | `30` | Minutes after which unused cores go back, see [policy.md](policy.md#cores-and-ram). `0` never takes them back. Needs `dibs-ram` and its `ram_state` |
+| `cores_warn_min` | `5` | Minutes ahead that the owner gets mail |
 
 ### Files and spool directories
 
@@ -83,6 +87,8 @@ keys, minutes in `_min`, hours in `_h` and MiB in `_mib`.
 |---|---|---|
 | `state` | `"/run/dibs-watchdog/state.json"` | Live state the watchdog writes. Must equal `--state` of the watchdog. The API answers 503 until it exists |
 | `ram_state` | `"/run/gpu-ram/state.json"` | Live RAM and CPU state, see [RAM and CPU state](hooks.md#ram-and-cpu-state). Without it, or once it is 30 s old, the page and the API show the cards only |
+| `active_users` | `"/var/lib/dibs/active-users"` | File with the time and the uids of everyone who uses the CPUs, for the share limit of the submit plugin. Must equal `active_users` in `submit.conf`. `""` stops writing it |
+| `cgroup_root` | `"/sys/fs/cgroup"` | Where the cgroups are |
 | `guarantees` | `"/var/lib/dibs/guarantees.json"` | File of protected booking ids and booking limits for the watchdog. Must equal `--guarantees`. `""` stops writing it |
 | `claim_caps` | `"/var/lib/dibs/claim-caps"` | File of `uid minutes` lines for the submit plugin. Must equal `claim_caps` in `submit.conf`. `""` stops writing it |
 | `maintenance` | `"/var/lib/dibs/maintenance"` | File of `id start end reason` lines for the submit plugin and `dibs-maint`. Must equal `maintenance` in `submit.conf`, `DIBS_MAINT_WINDOWS` and the path of `dibs-maint-tick.path`. `""` stops writing it |
@@ -120,6 +126,9 @@ that names the key. `DIBS_SUBMIT_CONF` names another path.
 | `cli_name` | `dibs` | Command name in the plugin's messages. Optional, an empty value means `dibs` |
 | `placeholder_node` | none | Slurm node that holds claims and bookings without a command, so they take no CPUs from batch jobs, see [Claims node](operations.md#claims-node). Every other job is kept off it. Without the key all jobs share the real node |
 | `claims_open_max` | `0` | Most claims one person may have open, running and pending together. `0` sets no limit. With a limit, claims take no job arrays |
+| `claims_cpus_max` | `0` | Most CPUs (threads) that the claims of one person hold together while others use the box, see [policy.md](policy.md#cores-and-ram). `0` sets no limit |
+| `claims_mem_max_gb` | `0` | The same for GB of RAM |
+| `active_users` | none | File the dashboard writes with who uses the CPUs. Must equal `active_users` in `dashboard.json`. Without it the two limits above always apply |
 
 ## maint.conf
 
@@ -296,12 +305,13 @@ to `admins` are always allowed.
 | Shard size | 1 GB in the dashboard, CLI and plugin, so `--shard-gb` stays 1 |
 | Claim limit | `claim_max_s` and `claim_max` |
 | Booking limit | `booking_max_s`, `booking_max` and `MaxTime` of `reserved` |
-| Partition names | `commons` and `reserved`, fixed in every program, and job names `gpu-claim` and `gpu-booking` |
+| Partition names | `commons` and `reserved`, fixed in every program, and job names `gpu-claim`, `gpu-claim-part`, `cpu-claim` and `gpu-booking` |
 | Database name | `db`, `--db`, `--db-name` of metrics and beat, and the grants in `examples/database.sql` |
 | Usage sample length | `rollup_min` and the watchdog `--rollup-min` |
 | Watchdog state | `state` and `--state` |
 | Guarantees file | `guarantees` and `--guarantees` |
 | Claim caps file | `claim_caps` in `dashboard.json` and `submit.conf` |
+| Active users file | `active_users` in `dashboard.json` and `submit.conf` |
 | Windows file | `maintenance` in `dashboard.json` and `submit.conf`, `DIBS_MAINT_WINDOWS`, and the path in `dibs-maint-tick.path` |
 | Outbox | `outbox` and `--outbox`, and `owner` of `dibs-outbox` is the dashboard user |
 | Inbox | `inbox` and `--inbox` of `dibs-google-chat`, and `inbox_uid` is the user that writes the files |

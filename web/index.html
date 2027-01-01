@@ -661,8 +661,8 @@ const gb = mib => mib == null ? "-" : (mib / 1024).toFixed(mib >= 10240 ? 1 : 2)
 const size = mib => mib == null ? "-" : `${(mib / 1024).toFixed(mib < 10189 ? 1 : 0).replace(/\.0$/, "")} GB`
 const sizeNow = mib => mib == null ? "-" : `${(mib / 1024).toFixed(1)} GB`
 const some = (v, fmt) => /^0(\.0)?( |$)/.test(fmt(v || 0)) ? "-" : fmt(v)
-const coresText = m => m == null ? "-" : `${(m / 1000).toFixed(1).replace(/\.0$/, "")} ${m === 1000 ? "core" : "cores"}`
-const coresNow = m => m == null ? "-" : `${(m / 1000).toFixed(1)} cores`
+const coresText = m => m == null ? "-" : `${(m / 1000).toFixed(1).replace(/\.0$/, "")} ${m === 1000 ? "CPU" : "CPUs"}`
+const coresNow = m => m == null ? "-" : `${(m / 1000).toFixed(1)} CPUs`
 const steady = (text, field, unit) => `<span class="steady" data-field="${esc(field)}" data-unit="${unit}"><span>${text}</span></span>`
 const disk = g => g == null ? "-" : g >= 1024 ? (g / 1024).toFixed(1) + " TB" : Math.round(g) + " GB"
 const gbn = v => v == null ? "-" : Number(v).toFixed(1).replace(/\.0$/, "")
@@ -880,7 +880,7 @@ function renderNow(st) {
   renderBar(cards)
   renderUsers(cards)
   renderKills(st.pending_kills || [])
-  renderJobs(st.claims || [], st.bookings || [])
+  renderJobs(st.claims || [], st.bookings || [], null, null, st.cores)
 }
 
 function gpuExcess(cards, name) {
@@ -915,8 +915,8 @@ function ownTile(name, d) {
 
 function useTile(name, used, total, own) {
   return `<div class="tile"><div class="k">${esc(name)}</div>` +
-    `<div class="v">${steady(coresNow(used), `tile ${name}`, "cores")} <small>of ${coresText(total)} used, ${Math.round(used / (total || 1) * 100)} %</small></div>` +
-    `<div class="own"><span>you</span><span class="use"><b>${steady(some(own, coresNow), `own ${name}`, "cores")}</b>in use</span></div></div>`
+    `<div class="v">${steady(coresNow(used), `tile ${name}`, "CPUs")} <small>of ${coresText(total)} used, ${Math.round(used / (total || 1) * 100)} %</small></div>` +
+    `<div class="own"><span>you</span><span class="use"><b>${steady(some(own, coresNow), `own ${name}`, "CPUs")}</b>in use</span></div></div>`
 }
 
 function allowance(claimed, share, fmt) {
@@ -955,7 +955,7 @@ function renderShared(st, cards) {
       limit: ramOwn.limit, rows: [...ramOwn.rows, ["claimable now", sizeNow(ram.claimable_mib)]], gone: lost.reduce((a, s) => a + Math.min(s.size_mib, s.loan_mib), 0),
       line: ram.mode === "log" ? "This is a trial, nothing is stopped yet." : "Excess can be stopped without warning.",
       alerts: [[lost.length ? `${size(lostMib)} stopped ${minutesAgo(lost[0].ts)}` : "", "red"], [waiting ? `${waiting} ${waiting === 1 ? "claim" : "claims"} waiting` : "", ""]] }),
-    !cpu ? "" : cpu.share_milli == null ? useTile("CPU", cpuUsed, cpuPool, cpuMine?.used_milli || 0) : ownTile("CPU", { fmt: coresNow, unit: "cores", whole: coresText, short: v => (v / 1000).toFixed(1), used: cpuUsed, total: cpuPool, own: cpuMine?.used_milli || 0, excess: cpuExcess(cpu, cpuMine),
+    !cpu ? "" : cpu.share_milli == null ? useTile("CPU", cpuUsed, cpuPool, cpuMine?.used_milli || 0) : ownTile("CPU", { fmt: coresNow, unit: "CPUs", whole: coresText, short: v => (v / 1000).toFixed(1), used: cpuUsed, total: cpuPool, own: cpuMine?.used_milli || 0, excess: cpuExcess(cpu, cpuMine),
       ...allowance(claimSizes(cpu, "size_milli").get(app.me) || 0, cpu.share_milli, coresText), line: "Excess is slowed down first." }),
   ].join("")
   const names = sharedNames(cards, ram, cpu)
@@ -966,7 +966,7 @@ function renderShared(st, cards) {
   renderSharedUsers(cards, ram, cpu, new Set(kills.map(k => k.user)))
   renderSharedKills(kills)
   renderStops(ram)
-  renderJobs(st.claims || [], st.bookings || [], ram, cpu?.claims && cpu)
+  renderJobs(st.claims || [], st.bookings || [], ram, cpu?.claims && cpu, st.cores)
 }
 
 function ramBar(ram, names) {
@@ -980,23 +980,26 @@ function ramBar(ram, names) {
 }
 
 function cpuBar(cpu, names) {
-  const known = names.filter(name => cpu.users[name]).map(name => ({ name, u: cpu.users[name], claimed: Math.min(cpu.users[name].used_milli, cpu.users[name].claims_milli || 0) }))
-  const reserved = known.map(({ name, u, claimed }) => ({ name, tier: "claim", v: claimed, of: u.claims_milli, label: `${name}, claim` }))
-  const loose = known.map(({ name, u, claimed }) => ({ name, tier: "unreserved", v: u.used_milli - claimed, excess: cpuExcess(cpu, u), label: `${name}, unreserved` }))
+  const claims = claimSizes(cpu, "size_milli")
+  const filled = u => Math.min(u.used_milli, u.claims_milli || 0)
   const system = Math.max(cpu.system_milli, cpu.total_milli - (cpu.pool_milli ?? cpu.total_milli))
-  const mixed = (cpu.claims || []).some(c => c.state !== "waiting" && !cpu.users[c.user])
-  loose.push({ tier: mixed ? "others" : "others loose", v: cpu.used_milli - cpu.system_milli - amount([...reserved, ...loose]), label: mixed ? "others, reserved and unreserved" : "others, unreserved" })
-  return `<div class="cardhead"><b>CPU</b><span class="note">${steady(coresNow(cpu.used_milli), "bar CPU", "cores")} used of ${coresText(cpu.total_milli)}</span></div>` +
-    zonedBar({ fmt: coresNow, whole: coresText, poolFmt: coresText, total: cpu.total_milli, pool: cpu.pool_milli, system, free: Math.max(0, cpu.total_milli - system - cpu.used_milli + cpu.system_milli), reserved, loose: loose.filter(p => p.v >= FAINT_MILLI), mixed })
+  const reserved = names.map(name => ({ name, tier: "claim", v: claims.get(name) || 0, use: cpu.users[name] && filled(cpu.users[name]), of: cpu.users[name] && claims.get(name), fixed: !cpu.users[name], label: `${name}, claim` }))
+  const loose = names.filter(name => cpu.users[name])
+    .map(name => ({ name, tier: "unreserved", v: cpu.users[name].used_milli - filled(cpu.users[name]), excess: cpuExcess(cpu, cpu.users[name]), label: `${name}, unreserved` }))
+  loose.push({ tier: "others loose", v: Math.max(0, cpu.used_milli - cpu.system_milli + (cpu.unused_milli || 0) - amount([...reserved, ...loose])), label: "others, unreserved" })
+  const room = Math.max(0, cpu.total_milli - system - amount(reserved)), wanted = amount(loose), fit = wanted > room ? room / wanted : 1
+  return `<div class="cardhead"><b>CPU</b><span class="note">${steady(coresNow(cpu.used_milli), "bar CPU", "CPUs")} used of ${coresText(cpu.total_milli)}</span></div>` +
+    zonedBar({ fmt: coresNow, whole: coresText, reservedFmt: coresText, poolFmt: coresText, total: cpu.total_milli, pool: cpu.pool_milli, system, free: Math.max(0, room - wanted), reserved, looseAll: wanted,
+      loose: loose.filter(p => p.v >= FAINT_MILLI).map(p => ({ ...p, v: p.v * fit, use: p.v })) })
 }
 
 function sharedNames(cards, ram, cpu) {
   const used = new Map(usersByUse(cards).map(name => [name, cards.reduce((a, c) => a + (c.users?.[name]?.used_mib || 0), 0)]))
-  const ramClaims = claimSizes(ram, "size_mib")
+  const ramClaims = claimSizes(ram, "size_mib"), cpuClaims = claimSizes(cpu, "size_milli")
   const seen = name => cards.some(c => c.users?.[name]?.used_mib > 0 || c.users?.[name]?.active || ["booking", "claim"].some(tier => granted(c, name, tier) > 0)) ||
-    ramClaims.has(name) || ram.users[name]?.held_mib >= FAINT_MIB || cpu?.users[name]?.claims_milli > 0 || cpu?.users[name]?.used_milli >= FAINT_MILLI
+    ramClaims.has(name) || ram.users[name]?.held_mib >= FAINT_MIB || cpuClaims.has(name) || cpu?.users[name]?.used_milli >= FAINT_MILLI
   for (const [name, u] of Object.entries(ram.users)) used.set(name, (used.get(name) || 0) + u.held_mib)
-  for (const name of [...ramClaims.keys(), ...Object.keys(cpu?.users || {})]) if (!used.has(name)) used.set(name, 0)
+  for (const name of [...ramClaims.keys(), ...cpuClaims.keys(), ...Object.keys(cpu?.users || {})]) if (!used.has(name)) used.set(name, 0)
   return [...used].filter(([name]) => seen(name)).sort((a, b) => (b[0] === app.me) - (a[0] === app.me) || b[1] - a[1]).map(([name]) => name)
 }
 
@@ -1014,7 +1017,7 @@ function sharedTable(cols, rows) {
 const sharedRow = (user, cells) => `<tr class="${user === app.me ? "me" : ""}">${cells}</tr>`
 
 function renderSharedUsers(cards, ram, cpu, doomed) {
-  const cols = [["User"], [steady("GPU", "users GPU", "GB"), "live"], ...(app.admin ? [[steady("RAM", "users RAM", "GB"), "live"], ...(cpu ? [[steady("CPU", "users CPU", "cores"), "live"]] : [])] : []), ["Last GPU use", app.admin ? "wide-only" : ""]]
+  const cols = [["User"], [steady("GPU", "users GPU", "GB"), "live"], ...(app.admin ? [[steady("RAM", "users RAM", "GB"), "live"], ...(cpu ? [[steady("CPU", "users CPU", "CPUs"), "live"]] : [])] : []), ["Last GPU use", app.admin ? "wide-only" : ""]]
   const unit = text => text.replace(/ (\S+)$/, '<span class="unit">&nbsp;$1</span>')
   const use = (v, excess, fmt, name, units, cls = "") => `<td class="live">${steady(some(v, fmt).replace(" ", "&nbsp;"), `users ${name}`, units)}${some(excess, fmt) !== "-" ? ` <span class="note excess ${cls}">${steady(unit(fmt(excess)), `users ${name} excess`, units)} excess</span>` : ""}</td>`
   const rows = sharedNames(cards, ram, cpu).filter(name => app.admin || cards.some(c => c.users?.[name])).map(name => {
@@ -1023,7 +1026,7 @@ function renderSharedUsers(cards, ram, cpu, doomed) {
     const last = Math.max(...on.map(u => u.last_seen || 0))
     const seen = on.some(u => u.active || u.used_mib > 0) ? "now" : last > 0 ? shortTime(last) : "-"
     return sharedRow(name, `<td>${dot(name)}</td>` + use(sum(on.map(u => u.used_mib)), gpuExcess(cards, name), sizeNow, "GPU", "GB", doomed.has(name) ? "doomed" : tone) +
-      (app.admin ? use(r?.held_mib, ramExcess(ram, r), sizeNow, "RAM", "GB", tone) + (cpu ? use(c?.used_milli, cpuExcess(cpu, c), coresNow, "CPU", "cores", tone) : "") : "") +
+      (app.admin ? use(r?.held_mib, ramExcess(ram, r), sizeNow, "RAM", "GB", tone) + (cpu ? use(c?.used_milli, cpuExcess(cpu, c), coresNow, "CPU", "CPUs", tone) : "") : "") +
       `<td class="${app.admin ? "wide-only" : ""}">${seen}</td>`)
   })
   $("users").innerHTML = rows.length ? sharedTable(cols, rows) : table([], [], "Nobody uses the card")
@@ -1103,7 +1106,7 @@ function zonedBar(z) {
     `${partTip(p.label, usedOf(p.use ?? p.v, p.of, p.fixed ? z.whole : fmt, z.whole) + excessNote(p, fmt) + (p.note || ""), all)}></div>`).join("")
   const split = '<div class="split"></div>'
   const zones = [["reserved", z.reserved], ["unreserved", z.loose]].filter(([, parts]) => amount(parts) > 0)
-  const inAll = (name, parts) => z.mixed ? `reserved and unreserved ${fmt(held)} in all` : `${name} ${(name === "reserved" && z.reservedFmt || fmt)(amount(parts))} in all`
+  const inAll = (name, parts) => `${name} ${(name === "reserved" && z.reservedFmt || fmt)(name === "unreserved" && z.looseAll || amount(parts))} in all`
   const rest = [{ tier: "headroom", v: headroom, label: "headroom", note: ", can be used but not claimed" }, { tier: "system", v: system, label: "system" }]
   return `<div class="barwrap"><div class="bar">${zones.map(([name, parts]) => segs(parts, inAll(name, parts))).join(split)}${zones.length ? split : ""}` +
     `<div class="seg free" ${partTip("free", fmt(z.free))}></div>${segs(rest)}</div>` +
@@ -1199,10 +1202,19 @@ function renderKills(kills) {
   $("kills").innerHTML = table(cols, rows, "No processes are scheduled to be killed")
 }
 
-function jobSizes(r, ram, cpu) {
+const cpusText = c => `${c.cpus} CPUs (${c.cores} ${c.cores === 1 ? "core" : "cores"})`
+
+function coreCells(c) {
+  const cell = (label, v, tip = "") => `<td class="num${v ? "" : " none"}" data-label="${label}"${tip && ` data-tip="${esc(tip)}" tabindex="0"`}>${v ? esc(v) : "-"}</td>`
+  const tip = !c ? "" : c.cpu_list ? `CPUs ${c.cpu_list}` : c.held_by ? `waiting, now with ${c.held_by}` : ""
+  return cell("RAM", c?.mem_gb ? size(c.mem_gb * 1024) : "") + cell("CPU", c ? cpusText(c) : "", tip)
+}
+
+function jobSizes(r, ram, cpu, cores) {
   const cell = (label, v, fmt, extra = "") => `<td class="num${v ? "" : " none"}" data-label="${label}">${v ? fmt(v) : "-"}${extra}</td>`
   const part = r.grant != null && r.grant !== r.req ? ` <span class="note">${size(r.grant)} granted</span>` : ""
-  return cell("GPU", r.req, size, part) + cell("RAM", ram.get(r.id)?.size_mib, size) + (cpu ? cell("CPU", cpu.get(r.id)?.size_milli, coresText) : "")
+  if (cores.has(r.id)) return cell("GPU", r.req, size, part) + coreCells(cores.get(r.id))
+  return cell("GPU", r.req, size, part) + cell("RAM", ram.get(r.id)?.size_mib, size) + (cpu || cores.size ? cell("CPU", cpu?.get(r.id)?.size_milli, coresText) : "")
 }
 
 function ramNote(c) {
@@ -1212,11 +1224,12 @@ function ramNote(c) {
   return `<span${left}>${steady(sizeNow(c.short_mib), "short", "GB")} short</span>`
 }
 
-function renderJobs(claims, bookings, ram, cpu) {
+function renderJobs(claims, bookings, ram, cpu, held) {
   const multi = manyCards()
   const byId = block => new Map((block?.claims || []).map(c => [c.id, c]))
-  const ramOf = byId(ram), cpuOf = cpu && byId(cpu)
-  const sizes = ram ? [{ label: "GPU", num: 1 }, { label: "RAM", num: 1 }, ...(cpu ? [{ label: "CPU", num: 1 }] : [])] : [{ label: "Request", num: 1 }, { label: "Grant", num: 1 }]
+  const ramOf = byId(ram), cpuOf = cpu && byId(cpu), coresOf = new Map((held || []).map(c => [c.id, c]))
+  const sizes = ram ? [{ label: "GPU", num: 1 }, { label: "RAM", num: 1 }, ...(cpu || coresOf.size ? [{ label: "CPU", num: 1 }] : [])]
+    : [{ label: "Request", num: 1 }, { label: "Grant", num: 1 }, ...(coresOf.size ? [{ label: "RAM", num: 1 }, { label: "CPU", num: 1 }] : [])]
   const cols = [{ label: "" }, { label: "ID", num: 1 }, { label: "User" }, ...(multi ? [{ label: "Card" }] : []), { label: "Kind" }, ...sizes, { label: "State" }, { label: "Start" }, { label: "End" }]
   const jobs = [
     ...bookings.map(b => ({ id: b.id, user: b.user, kind: "booking", req: b.shards * 1024,
@@ -1226,19 +1239,24 @@ function renderJobs(claims, bookings, ram, cpu) {
       start: c.first_seen, end: c.end, activeAt: c.state === "waiting" ? c.active_at : null, card: c.card })),
   ]
   const known = new Set(jobs.map(r => r.id))
+  for (const c of coresOf.values()) {
+    if (known.has(c.id)) continue
+    known.add(c.id)
+    jobs.push({ id: c.id, user: c.user, kind: "claim", req: null, grant: null, state: c.state, start: c.start, end: c.end, bare: true })
+  }
   for (const c of [...ramOf.values(), ...(cpuOf?.values() || [])]) {
     if (known.has(c.id)) continue
     known.add(c.id)
     jobs.push({ id: c.id, user: c.user, kind: "claim", req: c.gpu_mib, grant: null, state: c.state, start: c.start, end: c.end, bare: true })
   }
-  for (const r of jobs) if (["waiting", "short", "trial"].includes(ramOf.get(r.id)?.state)) r.state = ramOf.get(r.id).state
+  for (const r of jobs) if (!coresOf.has(r.id) && ["waiting", "short", "trial"].includes(ramOf.get(r.id)?.state)) r.state = ramOf.get(r.id).state
   jobs.sort(byStart)
   app.jobRows = new Map(jobs.map(r => [String(r.id), r]))
   const rows = jobs.map(r => `<tr class="${r.bare ? "" : "expandable "}${r.user === app.me ? "me" : ""}" data-job="${esc(r.id)}"${r.bare ? "" : ' tabindex="0" aria-expanded="false"'}>` +
     `<td>${r.bare ? "" : '<span class="caret">+</span>'}</td><td class="num">${esc(r.id)}</td><td>${dot(r.user)}</td>` +
     (multi ? `<td>${esc(gpuLabel(r.card))}</td>` : "") +
-    `<td>${r.kind}</td>${ram ? jobSizes(r, ramOf, cpuOf) : `<td class="num">${gb(r.req)}</td><td class="num">${gb(r.grant)}</td>`}` +
-    `<td class="what">${stateTags(r)}${ramNote(ramOf.get(r.id)) ? ` <span class="note">${ramNote(ramOf.get(r.id))}</span>` : ""}${r.activeAt ? ` <span class="note">active ${countdown(r.activeAt)}</span>` : ""}</td>` +
+    `<td>${r.kind}</td>${ram ? jobSizes(r, ramOf, cpuOf, coresOf) : `<td class="num">${gb(r.req)}</td><td class="num">${gb(r.grant)}</td>${coresOf.size ? coreCells(coresOf.get(r.id)) : ""}`}` +
+    `<td class="what">${stateTags(r)}${!coresOf.has(r.id) && ramNote(ramOf.get(r.id)) ? ` <span class="note">${ramNote(ramOf.get(r.id))}</span>` : ""}${r.activeAt ? ` <span class="note">active ${countdown(r.activeAt)}</span>` : ""}</td>` +
     (ram ? `<td class="from">${shortTime(r.start)}</td><td class="to">${shortTime(r.end)}</td></tr>` : `<td>${fmtTime(r.start)}</td><td>${fmtTime(r.end)}</td></tr>`))
   const html = table(cols, rows, "No claims or bookings right now")
   if (html === app.jobsHtml) return
@@ -1285,6 +1303,7 @@ function byStart(a, b) {
 
 function eventTitle(it) {
   const on = manyCards() && it.card != null ? ` on ${gpuLabel(it.card)}` : ""
+  if (it.cores && !it.request_gb) return `${it.user} ${cpusText(it.cores)}`
   if (it.kind === "claim") return `${it.user} ${it.grant_gb ?? "-"}/${it.request_gb} GB${on}`
   return `${it.user} ${it.request_gb} GB${on}`
 }
@@ -1370,8 +1389,9 @@ function showDetails(it) {
   $("detTitle").innerHTML = `${dot(it.user)} ${esc(it.kind)} ${esc(it.id)}`
   const rows = [
     ["State", stateTags(it)],
-    ["Request", `${esc(it.request_gb)} GB`],
+    ["Request", it.request_gb ? `${esc(it.request_gb)} GB` : "no card memory"],
     ["Grant", it.grant_gb == null ? "-" : `${esc(it.grant_gb)} GB`],
+    ...(it.cores ? [["CPUs", esc(cpusText(it.cores) + (it.cores.cpu_list ? `: ${it.cores.cpu_list}` : ", waiting"))], ["RAM", it.cores.mem_gb ? `${esc(it.cores.mem_gb)} GB` : "-"]] : []),
     ...(manyCards() ? [["Card", it.card == null ? "not placed yet" : esc(gpuLabel(it.card))]] : []),
     ["Start", esc(fmtTime(it.start))],
     ["End", esc(fmtTime(it.end))],
@@ -1685,8 +1705,8 @@ function renderServerTiles(s) {
   $("serverTiles").innerHTML = [
     tile("RAM used", gb(used), `of ${gb(s.mem_total_mib)}, ${Math.round(used / (s.mem_total_mib || 1) * 100)} %`),
     tile("Swap used", gb(s.swap_used_mib), `of ${gb(s.swap_total_mib)}`),
-    tile("CPU", `${Math.round(busy)} %`, `${cores(s.cpu_milli)} of ${nproc} cores`),
-    tile("Load", s.load1.toFixed(2), `1 minute, ${nproc} cores`),
+    tile("CPU", `${Math.round(busy)} %`, `${cores(s.cpu_milli)} of ${nproc} CPUs`),
+    tile("Load", s.load1.toFixed(2), `1 minute, ${nproc} CPUs`),
     tile("Memory pressure", `${psi >= 10 ? "! " : ""}${psi.toFixed(1)} %`, "tasks stalled on memory", psi >= 10 ? "alert" : ""),
     tile("Data", s.stale ? "! stale" : "fresh", `sampled ${fmtTime(s.ts, false)}`, s.stale ? "alert" : ""),
   ].join("")
@@ -1711,7 +1731,7 @@ function renderHostCharts(s, since) {
   const limits = hostLimits(s)
   lineChart($("hostRam"), { title: "RAM used", unit: "GB", fmt: v => `${gbn(v)} GB`, t0: t1 - span, t1, ymax: limits.ram,
     bucket: bucketOf(ram), empty: "No host samples in this period", series: [{ name: "RAM used", color: "var(--u0)", points: ram }] })
-  lineChart($("hostCpu"), { title: "CPU busy", unit: "cores", fmt: v => `${v.toFixed(1)} cores`, t0: t1 - span, t1,
+  lineChart($("hostCpu"), { title: "CPU busy", unit: "CPUs", fmt: v => `${v.toFixed(1)} CPUs`, t0: t1 - span, t1,
     ymax: limits.cpu,
     bucket: bucketOf(cpu), empty: "No host samples in this period", series: [{ name: "CPU busy", color: "var(--u0)", points: cpu }] })
 }
@@ -1921,9 +1941,9 @@ function renderUsage(d, since) {
   const ramColors = usageColors(users.slice(0, USAGE_TOP).map(u => u.user).sort())
   const dot = name => `<span class="dot" style="--c: ${ramColors.has(name) ? `var(--u${ramColors.get(name)})` : "var(--system)"}"></span>${esc(name)}`
   const cols = [{ label: "User" }, { label: "Peak RAM", num: 1 }, { label: "Avg RAM", num: 1 }, { label: "Peak swap", num: 1 }, { label: "Avg swap", num: 1 },
-    { label: "Peak CPU", num: 1, title: "cores" }, { label: "Avg CPU", num: 1, title: "cores" }]
+    { label: "Peak CPU", num: 1, title: "CPUs" }, { label: "Avg CPU", num: 1, title: "CPUs" }]
   const rows = users.map(u => `<tr class="${u.user === app.me ? "me" : ""}">${cellsOf(cols, [dot(u.user), gb(u.ram_peak_mib), gb(u.ram_avg_mib), gb(u.swap_peak_mib),
-    gb(u.swap_avg_mib), `${cores(u.cpu_peak_milli)} cores`, `${cores(u.cpu_avg_milli)} cores`])}</tr>`)
+    gb(u.swap_avg_mib), `${cores(u.cpu_peak_milli)} CPUs`, `${cores(u.cpu_avg_milli)} CPUs`])}</tr>`)
   $("usageUsers").innerHTML = table(cols, rows, "No usage rows in this period")
   const span = { "24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400, "90d": 90 * 86400 }[since]
   const t1 = Date.now() / 1000
@@ -1936,12 +1956,12 @@ function renderUsage(d, since) {
   }, picked: app.usageTs, empty: "No usage rows in this period" }
   const limits = hostLimits(d.host || {})
   lineChart($("usageRam"), { ...common, ymax: limits.ram, unit: "GB", fmt: v => `${gbn(v)} GB`, series: ramSeries(series, users.map(u => u.user), d.host_series || []) })
-  lineChart($("usageCpu"), { ...common, ymax: limits.cpu, unit: "cores", fmt: v => `${v.toFixed(1)} cores`, series: usageSeries(series, byCpu, "cpu_avg_milli", "cpu_max_milli", 1000, true) })
+  lineChart($("usageCpu"), { ...common, ymax: limits.cpu, unit: "CPUs", fmt: v => `${v.toFixed(1)} CPUs`, series: usageSeries(series, byCpu, "cpu_avg_milli", "cpu_max_milli", 1000, true) })
   renderDisk(d.disk || {}, t1 - span, t1)
   const top = d.top || []
   const tcols = [{ label: "User" }, { label: "#", num: 1 }, { label: "PID", num: 1 }, { label: "Name" }, { label: "RSS", num: 1 }, { label: "Age" }, { label: "CPU", num: 1 }]
   $("usageTop").innerHTML = table(tcols, top.map(t => `<tr>${cellsOf(tcols, [dot(t.user), esc(t.place), esc(t.pid), esc(t.name), gb(t.rss_mib),
-    esc(fmtDur(t.age_s)), `${cores(t.cpu_milli)} cores`])}</tr>`), "No process snapshots recorded")
+    esc(fmtDur(t.age_s)), `${cores(t.cpu_milli)} CPUs`])}</tr>`), "No process snapshots recorded")
   $("topWhen").textContent = top.length ? `at ${fmtTime(top[0].ts)}` : ""
   $("topLatest").hidden = app.usageTs == null
   app.usageEvents = { events: d.events || [], dot }
@@ -1976,7 +1996,7 @@ function snapshotHtml(s, dot) {
   const rows = [...s.processes].sort((a, b) => b.rss_mib - a.rss_mib)
   const pcols = [{ label: "User" }, { label: "PID", num: 1 }, { label: "Name" }, { label: "RSS", num: 1 }, { label: "Grew 5 min", num: 1 }, { label: "Age" }, { label: "CPU", num: 1 }, { label: "State" }]
   const body = rows.map(p => `<tr class="${p.killed ? "killed" : ""}">${cellsOf(pcols, [dot(p.user), esc(p.pid ?? "-"), esc(p.name), gb(p.rss_mib),
-    p.grew_mib == null ? "-" : `${p.grew_mib > 0 ? "+" : ""}${gb(p.grew_mib)}`, p.age_s == null ? "-" : esc(fmtDur(p.age_s)), p.cpu_milli == null ? "-" : `${cores(p.cpu_milli)} cores`,
+    p.grew_mib == null ? "-" : `${p.grew_mib > 0 ? "+" : ""}${gb(p.grew_mib)}`, p.age_s == null ? "-" : esc(fmtDur(p.age_s)), p.cpu_milli == null ? "-" : `${cores(p.cpu_milli)} CPUs`,
     p.killed ? `<span class="state st-down">${stateMark("down")}killed</span>${p.absent ? ` <span class="note">size at the kill, not in this scan</span>` : ""}` : ""])}</tr>`)
   const ccols = [{ label: "User" }, { label: "Command" }, { label: "Count", num: 1 }, { label: "RSS", num: 1 }]
   const commands = (s.commands || []).length ? `<h3>Largest commands per user</h3><div class="scroll stack">${table(ccols, s.commands.map(c => `<tr>${cellsOf(ccols, [dot(c.user), esc(c.name), esc(c.count), gb(c.rss_mib)])}</tr>`), "")}</div>` : ""
@@ -2203,7 +2223,7 @@ function renderMaintPlan(res) {
   const cs = res.conflicts || []
   const cols = [{ label: "Item" }, { label: "User" }, { label: "State" }, { label: "Times" }, { label: "Request", num: 1 }, { label: "What will happen" }]
   const rows = cs.map(c => `<tr><td>${esc(c.kind)} ${esc(c.id)}</td><td>${dot(c.user)}</td><td>${stateTag(c.state)}</td>` +
-    `<td>${esc(fmtTime(c.start))} to ${esc(fmtTime(c.end))}</td><td class="num">${esc(c.request_gb)} GB</td><td>${esc(MAINT_ACTION[c.action] || c.action)}</td></tr>`)
+    `<td>${esc(fmtTime(c.start))} to ${esc(fmtTime(c.end))}</td><td class="num">${c.request_gb || !c.cores ? `${esc(c.request_gb)} GB` : esc(cpusText(c.cores))}</td><td>${esc(MAINT_ACTION[c.action] || c.action)}</td></tr>`)
   $("maintPlan").innerHTML = `<p class="note">Window ${esc(fmtTime(w.start))} to ${esc(fmtTime(w.end))}, ${esc(span(w.start, w.end))}</p>` +
     table(cols, rows, "No claims or bookings overlap")
   app.maintConflicts = cs.length > 0

@@ -1,0 +1,17 @@
+[Unit]
+Description=dibs RAM and CPU readings, and which claimed cores are unused
+After=slurmctld.service
+[Service]
+Group=dibs
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+ProtectSystem=strict
+ProtectControlGroups=yes
+LogsDirectory=dibs-ram
+LogsDirectoryMode=0700
+RuntimeDirectory=gpu-ram
+RuntimeDirectoryMode=0750
+MemoryMax=512M
+ExecStart=/usr/local/sbin/dibs-ram --log --out /var/log/dibs-ram --state /run/gpu-ram/state.json --headroom-unit ''
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

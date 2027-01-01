@@ -1,5 +1,20 @@
 local CONF = os.getenv("DIBS_SUBMIT_CONF") or "/etc/dibs/submit.conf"
 
+local function core_threads()
+  local f = io.open("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list", "r")
+  local text = f ~= nil and f:read("*l") or "0"
+  if f ~= nil then
+    f:close()
+  end
+  local n = 0
+  for low, high in string.gmatch(text .. ",", "(%d+)%-?(%d*),") do
+    n = n + (tonumber(high) or tonumber(low)) - tonumber(low) + 1
+  end
+  return math.max(1, n)
+end
+
+local THREADS = core_threads()
+
 local function read_conf(path)
   local f, err = io.open(path, "r")
   if f == nil then
@@ -56,7 +71,12 @@ if CLI == "" then
 end
 local PLACEHOLDER_NODE = CONFIG["placeholder_node"] or ""
 local CLAIMS_OPEN_MAX = CONFIG["claims_open_max"] ~= nil and whole("claims_open_max") or 0
+local CPUS_MAX = CONFIG["claims_cpus_max"] ~= nil and whole("claims_cpus_max") or 0
+local MEM_MAX = CONFIG["claims_mem_max_gb"] ~= nil and whole("claims_mem_max_gb") or 0
+local ACTIVE_USERS = CONFIG["active_users"] or ""
+local ACTIVE_STALE_S = 300
 local ACCEPTED = {}
+local ACCEPTED_CORES = {}
 local ACCEPTED_S = 60
 local MAINT_MIN_CLAIM = 5
 local MAINT_MARGIN = 120
@@ -218,6 +238,25 @@ local function placed(comment)
   return string.match(comment or "", "^gpu:%d+@") ~= nil
 end
 
+-- cpus, GB of RAM and card claim id of a claim of cores, nil for any other comment
+local function core_terms(comment)
+  local cpus, rest = string.match(comment or "", "^cpu:([1-9]%d*)(.*)$")
+  if cpus == nil or #cpus > 4 then
+    return nil
+  end
+  local mem, tail = string.match(rest, "^ mem:([1-9]%d*)(.*)$")
+  rest = tail or rest
+  local of = string.match(rest, "^ of:([1-9]%d*)$")
+  if (rest ~= "" and of == nil) or #(mem or "") > 6 or #(of or "") > 10 then
+    return nil
+  end
+  return tonumber(cpus), tonumber(mem or 0), tonumber(of)
+end
+
+local function is_claim(comment)
+  return claim_gb(comment) ~= nil or core_terms(comment) ~= nil
+end
+
 local PLACED = "the dashboard picks the card of a claim, use --comment=gpu:N without @, or " .. CLI .. " claim"
 
 local function out_of_pool(n)
@@ -225,32 +264,80 @@ local function out_of_pool(n)
 end
 
 -- slurm.jobs can lag behind the newest submissions, accepted claims count on their own until it lists them
-local function open_claims(uid)
-  local n, listed, fresh = 0, 0, {}
-  for _, t in ipairs(ACCEPTED[uid] or {}) do
-    if t > os.time() - ACCEPTED_S then
-      table.insert(fresh, t)
+local function open_claims(uid, accepted, counts)
+  -- the second value is how many accepted ones are not listed yet
+  local open, listed, fresh = {}, 0, {}
+  for _, a in ipairs(accepted[uid] or {}) do
+    if a.time > os.time() - ACCEPTED_S then
+      table.insert(fresh, a)
     end
   end
-  ACCEPTED[uid] = fresh
+  accepted[uid] = fresh
   for _, job in pairs(slurm.jobs) do
-    if job.user_id == uid and has(job.partition, "commons") and claim_gb(job.comment) ~= nil then
+    if job.user_id == uid and has(job.partition, "commons") and counts(job.comment) then
       if open_job(job) then
-        n = n + 1
+        table.insert(open, job.comment)
       end
-      if fresh[1] ~= nil and job.submit_time >= fresh[1] then
+      if fresh[1] ~= nil and job.submit_time >= fresh[1].time then
         listed = listed + 1
       end
     end
   end
-  return n + math.max(0, #fresh - listed)
+  for i = listed + 1, #fresh do
+    table.insert(open, fresh[i].comment)
+  end
+  return open, math.max(0, #fresh - listed)
+end
+
+-- the cores of a card claim are no claim of their own
+local function counted(comment)
+  local cpus, _, of = core_terms(comment)
+  return claim_gb(comment) ~= nil or (cpus ~= nil and of == nil)
+end
+
+local function holds_cores(comment)
+  return core_terms(comment) ~= nil
+end
+
+-- nil when the job may hold the cores of claim of, a card claim of uid that has none yet
+local function of_error(uid, of)
+  local found = false
+  for id, job in pairs(slurm.jobs) do
+    id = job.job_id or id
+    if id == of then
+      if job.user_id ~= uid or not has(job.partition, "commons") or claim_gb(job.comment) == nil or not open_job(job) then
+        return string.format("job %.0f is not an open claim of yours, of: in the comment names your own claim", of)
+      end
+      found = true
+    elseif job.user_id == uid and open_job(job) and select(3, core_terms(job.comment)) == of then
+      return string.format("claim %.0f has cores already", of)
+    end
+  end
+  if not found then
+    local _, unlisted = open_claims(uid, ACCEPTED, counted)
+    if unlisted == 0 then
+      return string.format("you have no claim %.0f, of: in the comment names your own claim", of)
+    end
+  end
+  return nil
+end
+
+local function accept(accepted, uid, comment)
+  local fresh = {}
+  for _, a in ipairs(accepted[uid] or {}) do
+    if a.time > os.time() - ACCEPTED_S then
+      table.insert(fresh, a)
+    end
+  end
+  accepted[uid] = fresh
+  table.insert(fresh, {time = os.time(), comment = comment})
 end
 
 local function claim_count_error(uid)
   if CLAIMS_OPEN_MAX == 0 or privileged(uid) then
     return nil
   end
-  local n = open_claims(uid)
+  local n = #open_claims(uid, ACCEPTED, counted)
   if n < CLAIMS_OPEN_MAX then
     return nil
   end
@@ -261,6 +348,89 @@ end
 local function placeholder(job_desc)
   local body = string.gsub(job_desc.script or "", "#[^\n]*", "")
   return string.match(body, "^%s*(.-)%s*$") == "exec sleep infinity"
+end
+
+-- true while somebody else has work on the box, also when nobody can tell
+local function others_present(uid)
+  for _, job in pairs(slurm.jobs) do
+    if job.user_id ~= uid and open_job(job) and (not pending(job) or has(job.partition, "commons")) then
+      return true
+    end
+  end
+  local f = io.open(ACTIVE_USERS, "r")
+  if f == nil then
+    return true
+  end
+  local at = tonumber(f:read("*l") or "")
+  local found = at == nil or math.abs(os.time() - at) > ACTIVE_STALE_S
+  for line in f:lines() do
+    found = found or tonumber(line) ~= uid
+  end
+  f:close()
+  return found
+end
+
+local function cpus_text(cpus)
+  local cores = math.ceil(cpus / THREADS)
+  return string.format("%d CPUs (%d %s)", cpus, cores, cores == 1 and "core" or "cores")
+end
+
+local function amount(cpus, mem)
+  return string.format("%s and %d GB RAM", cpus_text(cpus), mem)
+end
+
+local function share_error(uid, cpus, mem)
+  if (CPUS_MAX == 0 and MEM_MAX == 0) or privileged(uid) then
+    return nil
+  end
+  local held_cpus, held_mem = 0, 0
+  for _, comment in ipairs(open_claims(uid, ACCEPTED_CORES, holds_cores)) do
+    local c, m = core_terms(comment)
+    held_cpus, held_mem = held_cpus + c, held_mem + m
+  end
+  local over_cpus = CPUS_MAX > 0 and held_cpus + cpus > CPUS_MAX
+  local over_mem = MEM_MAX > 0 and mem > 0 and held_mem + mem > MEM_MAX
+  if not (over_cpus or over_mem) or not others_present(uid) then
+    return nil
+  end
+  local most = {}
+  if CPUS_MAX > 0 then
+    table.insert(most, cpus_text(CPUS_MAX))
+  end
+  if MEM_MAX > 0 then
+    table.insert(most, MEM_MAX .. " GB RAM")
+  end
+  return string.format("the claims of one person may hold at most %s on %s while others use it, yours hold %s and you ask for %s more, "
+    .. "claim less or end one with %s cancel ID", table.concat(most, " and "), HOST, amount(held_cpus, held_mem), amount(cpus, mem), CLI)
+end
+
+-- a claim of cores gets whole cores and the RAM its comment names, and nothing else
+local function size_cores(job_desc)
+  local cpus, mem, of = core_terms(job_desc.comment)
+  cpus = math.ceil(cpus / THREADS) * THREADS
+  if not placeholder(job_desc) then
+    return "a claim of cores runs no command, give a batch job --cpus-per-task and --mem instead of the comment cpu:N"
+  end
+  if job_desc.shared == 0 or not (unset(job_desc.ntasks_per_node) or job_desc.ntasks_per_node == slurm.NO_VAL16) then
+    return "a claim of cores takes no --exclusive and no --ntasks-per-node"
+  end
+  for _, f in ipairs({"threads_per_core", "ntasks_per_core", "cores_per_socket", "sockets_per_node"}) do
+    if not (unset(job_desc[f]) or job_desc[f] == slurm.NO_VAL16) then
+      return "a claim of cores takes no option about threads, cores or sockets, only --comment=cpu:N"
+    end
+  end
+  if job_desc.array_inx ~= nil and job_desc.array_inx ~= "" then
+    return "claims take no job arrays, claim each job separately"
+  end
+  job_desc.num_tasks = 1
+  job_desc.min_nodes = 1
+  job_desc.max_nodes = 1
+  job_desc.cpus_per_task = cpus
+  job_desc.min_cpus = cpus
+  job_desc.pn_min_cpus = cpus
+  job_desc.pn_min_memory = mem > 0 and mem * 1024 or 100
+  job_desc.comment = "cpu:" .. cpus .. (mem > 0 and " mem:" .. mem or "") .. (of ~= nil and " of:" .. of or "")
+  return nil
 end
 
 local function pick_node(job_desc, held)
@@ -317,6 +487,13 @@ local function commons_error(job_desc, uid)
     return "commons takes no --gpus or GPU --tres-per-*, " .. HINT
   end
   local shards, gpu, bad, rest = parse_gres(job_desc.tres_per_node)
+  local cpus, mem, of = core_terms(job_desc.comment)
+  if cpus == nil and string.match(job_desc.comment or "", "^cpu:") then
+    return "a comment that starts with cpu: claims cores and reads cpu:N, cpu:N mem:GB or either with of:ID at the end"
+  end
+  if cpus ~= nil and (gpu or bad or shards ~= nil) then
+    return "the comment cpu:N claims cores only, claim GPU memory with them with " .. CLI .. " claim"
+  end
   if gpu then
     return "commons takes no --gres=gpu, " .. HINT
   end
@@ -336,7 +513,18 @@ local function commons_error(job_desc, uid)
   if n ~= nil and out_of_pool(n) then
     return string.format("--comment=gpu:%.0f is outside 1 to %d GB", n, POOL)
   end
-  if n ~= nil then
+  if cpus ~= nil then
+    local err = size_cores(job_desc)
+    if err then
+      return err
+    end
+    cpus = core_terms(job_desc.comment)
+    err = of ~= nil and of_error(uid, of) or nil
+    if err then
+      return err
+    end
+  end
+  if n ~= nil or cpus ~= nil then
     local cap = claim_cap(uid)
     if unset(job_desc.time_limit) then
       job_desc.time_limit = cap
@@ -349,7 +537,7 @@ local function commons_error(job_desc, uid)
     if err then
       return err
     end
-    if CLAIMS_OPEN_MAX > 0 and not privileged(uid) then
+    if CLAIMS_OPEN_MAX > 0 and of == nil and not privileged(uid) then
       if job_desc.array_inx ~= nil and job_desc.array_inx ~= "" then
         return "claims take no job arrays, claim each job separately"
       end
@@ -357,7 +545,18 @@ local function commons_error(job_desc, uid)
       if err then
         return err
       end
-      table.insert(ACCEPTED[uid], os.time())
+    end
+    if cpus ~= nil then
+      err = share_error(uid, cpus, mem)
+      if err then
+        return err
+      end
+      if CPUS_MAX > 0 or MEM_MAX > 0 then
+        accept(ACCEPTED_CORES, uid, job_desc.comment)
+      end
+    end
+    if of == nil then
+      accept(ACCEPTED, uid, job_desc.comment)
     end
   end
   return nil
@@ -448,11 +647,11 @@ function slurm_job_submit(job_desc, part_list, submit_uid)
       job_desc.begin_time = now
     end
   elseif has(part, "commons") then
-    job_desc.requeue = claim_gb(job_desc.comment) and 0 or 1
+    job_desc.requeue = is_claim(job_desc.comment) and 0 or 1
   end
   pick_node(job_desc, reserved or claim_gb(job_desc.comment) ~= nil)
   default_time_notice(job_desc, part_list, part)
-  if reserved or claim_gb(job_desc.comment) == nil then
+  if reserved or not is_claim(job_desc.comment) then
     maintenance_notice(job_desc, part_list, part)
   end
   return slurm.SUCCESS
@@ -469,6 +668,10 @@ function slurm_job_modify(job_desc, job_rec, part_list, modify_uid)
   end
   if has(job_rec.partition, "reserved") or has(job_desc.partition, "reserved") then
     slurm.log_user("bookings change only through the dashboard: " .. CLI .. " cancel ID, then " .. CLI .. " book")
+    return slurm.ERROR
+  end
+  if core_terms(job_rec.comment) ~= nil or string.match(job_desc.comment or "", "^cpu:") then
+    slurm.log_user("claims of cores change only through " .. CLI .. " modify ID and " .. CLI .. " cancel ID")
     return slurm.ERROR
   end
   if not pending(job_rec) and (job_desc.comment ~= nil or job_desc.tres_per_node ~= nil) then

@@ -518,7 +518,9 @@ class Fixture:
         pathlib.Path(self.sbatch_job).write_text(f"{self.sbatch_mode} {job_id}")
         now = time.time()
         ahead = int(datetime.datetime.fromisoformat(body["from"]).timestamp() - now) if "from" in body else 0
+        cores = {k: body.get(k, 0) for k in ("cpus", "mem_gb")} if ("cpus" in body and "command" not in body) else {}
         plan = {
+            **cores,
             "gb": body["gb"],
             "minutes": -(-ag.parse_dur(body["for"]) // 60),
             "begin_s": ahead if ahead >= 1 else None,
@@ -1090,10 +1092,12 @@ def test_importing_under_another_argv0_keeps_the_default_name():
 def test_parse_errors_print_verb_help():
     cases = [
         (["claim", "4", "--for", "10m", "--detach"], "--detach needs a command after --", "claim"),
-        (["claim", "4", "--for", "10m", "--cpus", "4"], "--cpus and --mem size a batch job", "claim"),
+        (["claim", "0", "--for", "10m"], "0 GB claims cores and RAM alone", "claim"),
+        (["claim", "0", "--for", "10m", "--cpus", "4", "--detach", "--", "x"], "no --detach", "claim"),
+        (["book", "4", "--for", "10m", "--from", "now+2d", "--cpus", "4"], "size the batch job of a booking", "book"),
         (["claim", "4", "--for", "10m", "python", "x"], "a command goes after --", "claim"),
         (["claim", "4", "--for", "10m", "--"], "-- must be followed by a command", "claim"),
-        (["claim", "0", "--for", "10m"], "use a whole number from 1 up", "claim"),
+        (["claim", "-1", "--for", "10m"], "use a whole number from 1 up", "claim"),
         (["book", "40", "--for", "3h", "--from", "now+2d"], "--note is required when not on a terminal", "book"),
         (["book", "40", "--for", "3h", "--from", "now+2d", "--note", " "], "--note must say", "book"),
         (
@@ -1737,7 +1741,10 @@ def test_sbatch_argv_matches_gpu_dashboard():
         for kind, size, minutes, begin_s, command, cwd, cpus, mem_gb in cases:
             begin = f"now+{begin_s}" if begin_s else None
             args = ("/home/u", kind, size, minutes, begin, command, cwd, cpus, mem_gb)
-            assert ag.sbatch_argv(*args, cli=cli) == server.sbatch_argv(*args, cli=cli)
+            for held in (False, True):
+                assert ag.sbatch_argv(*args, cli, held) == server.sbatch_argv(*args, cli, held)
+    for args in ((60, None, 8, 20, 7), (60, "now+5", 2, 0)):
+        assert ag.cores_argv(*args) == server.cores_argv(*args)
     named = ag.sbatch_argv("/home/u", "claim", 4, 10, command=["x"], cli="gpubook")
     assert "--output=/home/u/gpubook-%j.log" in named
     assert named[-1] == "--wrap=exec bash -lc 'exec gpubook wait --exec $SLURM_JOB_ID -- x'"
@@ -2557,6 +2564,66 @@ def test_version_is_the_newest_changelog_entry():
     )
     newest = re.search(r"^## (\S+)$", (ROOT / "CHANGELOG.md").read_text(), re.M).group(1)
     assert r.stdout == f"dibs {newest}\n"
+
+
+CORES = {
+    "job": 201,
+    "cpus": 8,
+    "cores": 4,
+    "held_by": "",
+    "cpu_list": "2-5,18-21",
+    "mem_gb": 20,
+    "state": "active",
+}
+
+
+def with_cores(fx, job_id, **over):
+    """Give claim job_id of the fixture cores, in its item and in the state."""
+    cores = dict(CORES, **over)
+    next(i for i in fx.items if i["id"] == job_id)["cores"] = cores
+    card = any(c["id"] == job_id for c in fx.state["claims"])
+    fx.state["cores"] = [dict(cores, id=job_id, user="alice", card=card, start=fx.now, end=fx.now + 3600)]
+
+
+def test_claimed_cores_show_everywhere(tmp_path):
+    with fixture(tmp_path) as fx:
+        with_cores(fx, 123)
+        row = re.search(r"^ *123 .*$", fx.run("bookings").stdout, re.M).group(0)
+        assert "8 (2-5,18-21)  20 GB" in row
+        row = re.search(r"^ *123 .*$", fx.run().stdout, re.M).group(0)
+        assert "8 (2-5,18-21)  20 GB" in row
+        assert fx.run("env", "123").stdout == f"export CUDA_VISIBLE_DEVICES={UUID0}\nexport DIBS_CPUS=2-5,18-21\n"
+
+
+def test_cores_alone_show_without_a_card(tmp_path):
+    with fixture(tmp_path) as fx:
+        fx.items.append(item(300, "alice", "claim", 0, "active", fx.now, fx.now + 3600, mine=True, card=None))
+        with_cores(fx, 300)
+        assert re.search(r"^ *300  claim .* 8 \(2-5,18-21\)  20 GB  active", fx.run().stdout, re.M)
+        assert fx.run("env", "300").stdout == "export DIBS_CPUS=2-5,18-21\n"
+        done = fx.run("wait", "300")
+        assert (done.returncode, done.stdout) == (0, "claim 300 is active: 8 CPUs (4 cores): 2-5,18-21\n")
+
+
+def test_a_refused_second_job_takes_the_card_part_with_it(tmp_path):
+    with fixture(tmp_path) as fx:
+        refuse = tmp_path / "refuse"
+        refuse.write_text(f'#!/bin/sh\ncase "$*" in *cpu-claim*) echo no >&2; exit 1;; esac\nexec {fx.sbatch} "$@"\n')
+        refuse.chmod(0o755)
+        env = dict(os.environ, DIBS_SOCKET=fx.path, DIBS_CLIENT_CONF=NO_CONF, DIBS_SBATCH=str(refuse))
+        argv = [sys.executable, SCRIPT, "claim", "4", "--cpus", "8", "--mem", "20", "--for", "1h"]
+        done = subprocess.run(argv, capture_output=True, text=True, env=env, check=False)
+        assert done.returncode == 1 and "nothing was submitted" in done.stderr
+        [card] = fx.sbatch_calls()
+        assert "--comment=gpu:4" in card and "--hold" in card
+        assert len(fx.find("DELETE", "/api/v1/claims/200")) == 1
+
+
+def test_cores_of_somebody_else_never_show_on_a_claim(tmp_path):
+    with fixture(tmp_path) as fx:
+        fx.state["cores"] = [dict(CORES, id=123, user="bob", card=True, start=fx.now, end=fx.now + 3600)]
+        assert "2-5,18-21" not in fx.run().stdout
+        assert "DIBS_CPUS" not in fx.run("env", "123").stdout
 
 
 if __name__ == "__main__":

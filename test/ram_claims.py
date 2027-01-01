@@ -92,7 +92,7 @@ class Box:
         (procs / "self").mkdir(parents=True)
         (procs / "self" / "mountinfo").write_text("")
         ticks = int(self.clock * 2 * (len(self.cache) + 0.5) * ram.CLK_TCK)
-        cores = "".join(f"cpu{i} 0\n" for i in range(32))
+        cores = "".join(f"cpu{i} 0 0 0 0 0 0 0 0\n" for i in range(32))
         (procs / "stat").write_text(f"cpu  {ticks} 0 0 {self.clock * 900} 50 0 0 0 0 0\n{cores}intr 1\n")
         (procs / "meminfo").write_text(f"MemTotal: {128 * GIB // 1024} kB\n")
         core = {u: sum(p["size"] for p in self.progs.values() if p["uid"] == u) for u in self.cache}
@@ -693,3 +693,142 @@ def test_broken_kept_state_starts_fresh(box, text):
     box.user(A, 1)
     box.start().run()
     assert box.w.claims == [] and box.events("start")[0]["fresh"]
+
+
+class Cpus:
+    """A proc and cgroup tree of 8 CPUs, driven by who runs where for a while."""
+
+    def __init__(self, tmp):
+        self.tmp, self.busy, self.threads, self.slices, self.mono = tmp, [0] * 8, {}, {A: 0, B: 0}, 0
+        self.use = ram.CpuUse(f"{tmp}/cg", f"{tmp}/proc", "user.slice")
+
+    def round(self, cpus="2-5", hidden=None, seconds=10, **work):
+        """One reading after work, {name: (uid, cgroup, cpu, seconds of CPU)} per thread. hidden is (uid, cpu, seconds)."""
+        for name, (uid, cgroup, cpu, used) in work.items():
+            old = self.threads.get(name, (0, 0, 0, 0))[3]
+            self.threads[name] = (uid, cgroup, cpu, old + int(used * ram.CLK_TCK))
+            self.busy[cpu] += int(used * ram.CLK_TCK)
+            if "user.slice" in cgroup:
+                self.slices[int(ram.SLICE_RE.search(cgroup).group(1))] += used
+        if hidden:
+            self.slices[hidden[0]] += hidden[2]
+            self.busy[hidden[1]] += int(hidden[2] * ram.CLK_TCK)
+        proc = self.tmp / "proc"
+        proc.mkdir(exist_ok=True)
+        (proc / "stat").write_text("cpu  0\n" + "".join(f"cpu{i} {t} 0 0 9 0 0 0 0\n" for i, t in enumerate(self.busy)))
+        for pid, (uid, cgroup, cpu, ticks) in enumerate(self.threads.values(), 100):
+            d = proc / str(pid) / "task" / str(pid)
+            d.mkdir(parents=True, exist_ok=True)
+            f = ["S"] + ["0"] * 10 + [str(ticks), "0"] + ["0"] * 6 + ["5"] + ["0"] * 16 + [str(cpu)]
+            for path in (d, proc / str(pid)):
+                (path / "stat").write_text(f"{pid} (a b) c) {' '.join(f)}\n")
+            (proc / str(pid) / "status").write_text(f"Name:\tx\nUid:\t{uid} {uid} {uid} {uid}\n")
+            (proc / str(pid) / "cgroup").write_text(f"0::/{cgroup}\n")
+        for uid, used in self.slices.items():
+            d = self.tmp / f"cg/user.slice/user-{uid}.slice"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "cpu.stat").write_text(f"usage_usec {int(used * 1e6)}\n")
+        self.mono += seconds
+        claimed = None if cpus is None else ram.cpu_numbers(cpus)
+        return self.use.look({7: (str(A), claimed)}, 1000.0 + self.mono, self.mono)[7]
+
+
+def session(uid):
+    return f"user.slice/user-{uid}.slice/session-1.scope"
+
+
+def test_unused_cores_count_from_the_first_quiet_reading(tmp_path):
+    box = Cpus(tmp_path)
+    assert box.round() is None
+    assert box.round() == 1010
+    assert box.round(mate=(B, session(B), 3, 9)) == 1010
+    assert box.round(elsewhere=(A, session(A), 1, 9)) == 1010
+
+
+def test_work_of_the_owner_anywhere_keeps_the_cores(tmp_path):
+    for i, (uid, cgroup) in enumerate(
+        [
+            (A, session(A)),
+            (0, session(A)),
+            (A, "system.slice/docker-1.scope"),
+            (0, f"system.slice/docker-{HEX}.scope"),
+        ]
+    ):
+        (tmp_path / str(i)).mkdir()
+        box = Cpus(tmp_path / str(i))
+        box.round()
+        assert box.round() is not None
+        assert box.round(job=(uid, cgroup, 4, 9)) is None, (uid, cgroup)
+
+
+def test_programs_that_ended_between_readings_count_where_cpus_were_busy(tmp_path):
+    box = Cpus(tmp_path)
+    box.round()
+    assert box.round(hidden=(A, 1, 9)) is not None
+    assert box.round(hidden=(A, 3, 9)) is None
+
+
+def test_missing_data_starts_the_count_again(tmp_path):
+    box = Cpus(tmp_path)
+    box.round()
+    assert box.round() == 1010
+    assert box.round(cpus=None) is None
+    assert box.round() == 1030
+    assert box.round(seconds=60) is None
+    assert box.round() == 1100
+
+
+def test_comment_of_claimed_cores():
+    assert ram.parse_cores("cpu:8 mem:20 of:12") == (20, 12)
+    assert ram.parse_cores("cpu:8") == (None, None)
+    for text in ("cpu:0", "mem:20", "cpu:8 of:1 mem:2", "cpu:8\n"):
+        assert ram.parse_cores(text) is None, text
+
+
+def test_cores_without_a_readable_cpuset_are_never_unused(box):
+    box.user(A, 2)
+    box.start().job(6, A, "gpu:4@0")
+    box.job(7, A, "cpu:4 mem:8 of:6")
+    box.jobs[-1]["cpus"] = {"set": True, "infinite": False, "number": 4}
+    box.run(12, every=5)
+    state = json.loads((box.tmp / "out" / "state.json").read_text())
+    assert state["cores"] == [{"job": 7, "idle_since": None}]
+    assert [c["id"] for c in state["ram"]["claims"]] == [6]
+
+
+def test_claimed_cpus_in_the_cpu_block():
+    block = ram.cpu_block((0, {}, 0, 32), (10, {"amy": 30_000_000, "bob": 10_000_000}, 40, 32), 30)
+    rows = [
+        ram.Row(8, "amy", "commons", 20, None, None, 1, 2, cpus=8, of=7),
+        ram.Row(9, "zoe", "commons", None, None, None, 1, 2, cpus=4),
+    ]
+    out = ram.add_cpu_claims(block, rows)
+    assert [(c["id"], c["user"], c["size_milli"]) for c in out["claims"]] == [(7, "amy", 8000), (9, "zoe", 4000)]
+    assert out["users"] == {
+        "amy": {"used_milli": 3000, "claims_milli": 8000},
+        "bob": {"used_milli": 1000},
+        "zoe": {"used_milli": 0, "claims_milli": 4000},
+    }
+    assert out["unused_milli"] == 9000
+
+
+def test_one_busy_thread_keeps_a_large_claim(tmp_path):
+    box = Cpus(tmp_path)
+    box.round(cpus="0-7")
+    assert box.round(cpus="0-7") == 1010
+    assert box.round(cpus="0-7", job=(A, session(A), 4, 10)) is None
+
+
+def test_of_counts_only_for_the_owner_of_the_claim():
+    job = {"partition": "commons", "job_state": ["RUNNING"], "cpus": {"set": True, "number": 2}}
+    card = {"job_id": 7, "user_name": "amy", "comment": "gpu:16@0", "partition": "commons", "job_state": ["PENDING"]}
+    mine, forged = (dict(job, job_id=i, user_name=u, comment="cpu:2 of:7") for i, u in ((8, "amy"), (9, "bob")))
+    assert [(r.id, r.of) for r in ram.parse_squeue(json.dumps({"jobs": [card, mine, forged]}))] == [(8, 7), (9, None)]
+
+
+def test_ram_that_slurm_holds_is_active_at_any_size(box):
+    box.user(A, 2)
+    box.start().job(7, A, "cpu:4 mem:60")
+    box.run(3)
+    [claim] = json.loads((box.tmp / "out/state.json").read_text())["ram"]["claims"]
+    assert (claim["id"], claim["state"], claim["size_mib"]) == (7, "active", 60 * 1024)

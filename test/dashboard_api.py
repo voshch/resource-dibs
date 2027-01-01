@@ -383,6 +383,7 @@ def test_items_from_squeue_and_state():
         "protect": None,
         "protected": False,
         "card": 0,
+        "cores": None,
         "mine": True,
     }
     assert items[124]["kind"] == "booking" and items[124]["state"] == "active"
@@ -909,6 +910,7 @@ def test_ended_items_map_table_rows_and_skip_live_jobs():
             "end": now - 6 * H,
             "state": "done",
             "card": 1,
+            "cores": None,
         },
         {
             "job_id": 8,
@@ -924,6 +926,7 @@ def test_ended_items_map_table_rows_and_skip_live_jobs():
             "end": now - 2 * H,
             "state": "cancelled",
             "card": None,
+            "cores": None,
         },
         {
             "job_id": 9,
@@ -956,6 +959,7 @@ def test_ended_items_map_table_rows_and_skip_live_jobs():
             "protect": "ramps up",
             "protected": True,
             "card": 1,
+            "cores": None,
             "mine": False,
         },
         {
@@ -972,6 +976,7 @@ def test_ended_items_map_table_rows_and_skip_live_jobs():
             "protect": None,
             "protected": False,
             "card": None,
+            "cores": None,
             "mine": True,
         },
     ]
@@ -1355,7 +1360,7 @@ def test_http_as_a_plain_user():
         assert request(s.tcp(), "GET", "/api/v1/me") == (200, YOU)
         status, state = request(s.unix(), "GET", "/api/v1/state")
         assert status == 200 and state.pop("disk")["total_gb"] > 0
-        assert state == dict(s.state, me=YOU, maintenance=[], colors=s.app.colors())
+        assert state == dict(s.state, me=YOU, maintenance=[], cores=[], colors=s.app.colors())
         assert request(s.unix(), "GET", "/api/v1/bookings?from=0&to=1") == (200, {"items": []})
         status, page = request(s.tcp(), "GET", "/")
         assert status == 200 and page.startswith(b"<!doctype html>")
@@ -1505,7 +1510,7 @@ def test_state_without_usable_ram_state_is_the_watchdog_state_alone():
         written, state = state_with_ram(doc)
         state.pop("disk")
         state.pop("colors")
-        assert state == dict(written, me=YOU, maintenance=[]), doc
+        assert state == dict(written, me=YOU, maintenance=[], cores=[]), doc
 
 
 def test_live_numbers_keep_one_decimal_and_fixed_sizes_stay_whole():
@@ -1522,9 +1527,9 @@ def test_live_numbers_keep_one_decimal_and_fixed_sizes_stay_whole():
     done = subprocess.run(["node", "-e", code], capture_output=True, text=True, check=True)
     assert json.loads(done.stdout) == [
         ["22.0 GB", "9.9 GB", "1.0 GB", "0.0 GB"],
-        ["8.0 cores", "12.7 cores"],
+        ["8.0 CPUs", "12.7 CPUs"],
         ["22 GB", "88 GB", "96 GB"],
-        ["1 core", "31 cores"],
+        ["1 CPU", "31 CPUs"],
         ["-", "-", "0.1 GB"],
     ]
 
@@ -3240,6 +3245,7 @@ def test_conflicts_cancel_approved_bookings_and_claims_starting_inside():
             "start": NOW + 2 * H,
             "end": NOW + 4 * H,
             "request_gb": pending_claim["request_gb"],
+            "cores": None,
             "action": "cancel",
         }
     ]
@@ -3941,6 +3947,268 @@ def test_groups_without_every_key_stop_the_start():
                 assert "admins, mesh, users" in str(e), groups
         path.write_text(json.dumps({"groups": {"users": ["lab"], "mesh": [], "admins": ["staff"]}}))
         assert gd.load_config(str(path))["groups"]["admins"] == ["staff"]
+
+
+def number(n):
+    return {"set": True, "infinite": False, "number": int(n)}
+
+
+def queue_job(job_id, comment, user=ME, state="RUNNING", began=0, cpus=1, mem=100, hold=False, node="box1", **extra):
+    """One job of squeue --json in commons that started or became eligible began seconds ago."""
+    at = number(time.time() - began)
+    return {
+        "job_id": job_id,
+        "user_name": user,
+        "partition": "commons",
+        "comment": comment,
+        "tres_per_node": "",
+        "job_state": [state],
+        "state_reason": "JobHeldUser" if hold else "None",
+        "hold": hold,
+        "eligible_time": {"set": False} if hold else at,
+        "start_time": at if state == "RUNNING" else {"set": False},
+        "end_time": number(time.time() + H),
+        "submit_time": at,
+        "time_limit": number(60),
+        "cpus": number(cpus),
+        "memory_per_node": number(mem),
+        "nodes": node if state == "RUNNING" else "",
+        "excluded_nodes": "box1-claims" if comment.startswith("cpu:") else "",
+        **extra,
+    }
+
+
+@contextlib.contextmanager
+def slurm_box(*jobs, unused=None, **overrides):
+    """A dashboard over a made-up Slurm: squeue shows jobs, scancel and scontrol only write down their arguments."""
+    path = os.environ["PATH"]
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        (tmp / "bin").mkdir()
+        for name, script in {
+            "squeue": f"exec cat {tmp}/queue.json",
+            "scancel": f'echo "scancel $*" >> {tmp}/calls',
+            "scontrol": f'echo "scontrol $*" >> {tmp}/calls',
+        }.items():
+            (tmp / "bin" / name).write_text(f"#!/bin/sh\n{script}\n")
+            (tmp / "bin" / name).chmod(0o755)
+        cg = tmp / "cg/system.slice/box1_slurmstepd.scope/job_8"
+        cg.mkdir(parents=True)
+        (cg / "cpuset.cpus.effective").write_text("2-5,18-21\n")
+        ram = {"ts": time.time(), "cores": [{"job": 8, "idle_since": unused}]}
+        (tmp / "ram.json").write_text(json.dumps(ram))
+        os.environ["PATH"] = f"{tmp}/bin:{path}"
+        settings = {
+            "slurm": True,
+            "ram_state": str(tmp / "ram.json"),
+            "cgroup_root": str(tmp / "cg"),
+            "active_users": str(tmp / "active"),
+            "claim_caps": "",
+            "guarantees": "",
+        }
+        server = Server(tmp, **{**settings, **overrides})
+        server.tmp = tmp
+        server.queue = lambda *now: (tmp / "queue.json").write_text(json.dumps({"jobs": now}))
+        server.queue(*jobs)
+
+        def calls():
+            log = tmp / "calls"
+            text = log.read_text() if log.exists() else ""
+            log.unlink(missing_ok=True)
+            return text.splitlines()
+
+        server.calls = calls
+        server.mails = lambda: [json.loads(p.read_text())["text"] for p in sorted((tmp / "outbox").iterdir())]
+        try:
+            yield server
+        finally:
+            server.close()
+            os.environ["PATH"] = path
+
+
+CARD = queue_job(7, "gpu:16@0", node="box1-claims", began=100)
+CORES = queue_job(8, "cpu:8 mem:20 of:7", cpus=8, mem=20480, began=100)
+
+
+def test_cores_belong_to_their_claim():
+    with slurm_box(CARD, CORES, queue_job(9, "cpu:4", user="bob", cpus=4, began=100)) as s:
+        status, answer = request(s.unix(), "GET", "/api/v1/bookings")
+        items = {i["id"]: i for i in answer["items"]}
+        assert status == 200 and sorted(items) == [7, 9]
+        cores = items[7]["cores"]
+        assert (cores["job"], cores["cpus"], cores["cpu_list"], cores["mem_gb"]) == (8, 8, "2-5,18-21", 20)
+        assert (items[9]["request_gb"], items[9]["card"], items[9]["state"]) == (0, None, "active")
+        assert items[9]["cores"]["cpu_list"] is None
+        state = request(s.unix(), "GET", "/api/v1/state")[1]
+        assert [(c["id"], c["user"], c["card"]) for c in state["cores"]] == [(7, ME, True), (9, "bob", False)]
+
+
+def test_a_claim_ends_and_changes_as_a_whole():
+    with slurm_box(CARD, CORES) as s:
+        assert request(s.unix(), "POST", "/api/v1/claims/7", {"for": "2h"})[0] == 200
+        assert s.calls() == ["scontrol update JobId=7 TimeLimit=120", "scontrol update JobId=8 TimeLimit=120"]
+        assert request(s.unix(), "DELETE", "/api/v1/claims/7")[0] == 200
+        assert s.calls() == ["scancel 7 8"]
+    with slurm_box(queue_job(8, "cpu:8", cpus=8)) as s:
+        status, err = request(s.unix(), "POST", "/api/v1/claims/8", {"gb": 4})
+        assert status == 409 and "holds no card memory" in err["error"]
+
+
+def test_cores_end_with_their_card_part():
+    with slurm_box(CORES, queue_job(9, "cpu:4", began=900), queue_job(7, "gpu:4@0", user="bob")) as s:
+        s.app.tick(time.time())
+        assert s.calls() == ["scancel 8"]
+
+
+def test_the_card_part_starts_once_the_cores_have():
+    card = queue_job(7, "gpu:16@0", state="PENDING", hold=True)
+    waiting = queue_job(8, "cpu:8 mem:20 of:7", state="PENDING", cpus=8)
+    with slurm_box(card, waiting) as s:
+        s.app.tick(time.time())
+        assert s.calls() == []
+        s.queue(card, CORES)
+        s.app.tick(time.time())
+        assert s.calls() == ["scontrol release 7"]
+
+
+def test_a_claim_that_does_not_start_as_a_whole_goes_as_a_whole():
+    card = queue_job(7, "gpu:16@0", state="PENDING", hold=True)
+    waiting = queue_job(8, "cpu:8 mem:20 of:7", state="PENDING", cpus=8, mem=20480, began=301)
+    bob = queue_job(5, "", user="bob", cpus=30, mem=40960)
+    elsewhere = queue_job(6, "gpu:4@0", user="zoe", node="box1-claims")
+    with slurm_box(card, waiting, bob, elsewhere) as s:
+        s.app.tick(time.time())
+        assert s.calls() == ["scancel 7 8"]
+        [mail] = s.mails()
+        assert "cancelled as a whole" in mail and "and 20 GB RAM were not free" in mail
+        assert "they are with bob 30 CPUs and 40 GB RAM (job 5)." in mail
+    pending = queue_job(7, "gpu:16@0", state="PENDING", state_reason="ReqNodeNotAvail")
+    with slurm_box(pending, queue_job(8, "cpu:8 of:7", cpus=8, began=301)) as s:
+        s.app.tick(time.time())
+        assert s.calls() == ["scancel 7 8"] and "card part did not start" in s.mails()[0]
+
+
+def test_a_card_part_without_its_cores_does_not_wait_for_ever():
+    lone = {"state": "PENDING", "hold": True, "name": gd.CARD_PART}
+    with slurm_box(
+        queue_job(7, "gpu:16@0", began=301, **lone),
+        queue_job(9, "gpu:16@0", began=299, **lone),
+        queue_job(10, "gpu:16@0", began=301, **dict(lone, name="gpu-claim")),
+    ) as s:
+        s.app.tick(time.time())
+        assert s.calls() == ["scancel 7"] and len(s.mails()) == 1
+
+
+def test_a_forged_comment_reaches_nobody_else():
+    old = {"user": "bob", "state": "PENDING", "began": 900}
+    alice = [
+        queue_job(555, "", user="alice", state="PENDING"),
+        queue_job(556, "gpu:16@0", user="alice", state="PENDING", hold=True),
+        queue_job(557, "gpu:16@0", user="alice", node="box1-claims"),
+    ]
+    forged = [queue_job(900 + i, f"cpu:2 of:{i}", **old) for i in (555, 556, 557)]
+    with slurm_box(*alice, *forged, queue_job(8, "cpu:8 of:557", user="bob", cpus=8)) as s:
+        assert s.app.cores(time.time()) == []
+        assert [i["cores"] for i in s.app.items() if i["user"] == "alice"] == [None, None]
+        s.app.tick(time.time())
+        assert sorted(s.calls()) == ["scancel 1455", "scancel 1456", "scancel 1457", "scancel 8"]
+
+
+def test_only_the_first_job_holds_the_cores_of_a_claim():
+    with slurm_box(CARD, CORES, queue_job(9, "cpu:4 of:7", cpus=4), queue_job(10, "cpu:4 of:8", cpus=4)) as s:
+        assert [(c["id"], c["job"]) for c in s.app.cores(time.time())] == [(7, 8)]
+        s.app.tick(time.time())
+        assert sorted(s.calls()) == ["scancel 10", "scancel 9"]
+
+
+def test_a_card_part_released_late_gets_its_full_wait():
+    card = queue_job(7, "gpu:16@0", state="PENDING", hold=True)
+    with slurm_box(card, queue_job(8, "cpu:8 of:7", cpus=8, began=900)) as s:
+        now = time.time()
+        s.app.tick(now)
+        s.queue(dict(card, hold=False), queue_job(8, "cpu:8 of:7", cpus=8, began=900))
+        s.app.tick(now + 290)
+        assert s.calls() == ["scontrol release 7"]
+        s.app.tick(now + 310)
+        assert s.calls() == ["scancel 7 8"]
+
+
+def test_a_suspended_card_part_keeps_its_cores():
+    with slurm_box(queue_job(7, "gpu:16@0", state="SUSPENDED"), CORES) as s:
+        s.app.tick(time.time())
+        assert s.calls() == []
+
+
+def test_a_window_cuts_and_cancels_both_jobs_of_a_claim():
+    with slurm_box(CARD, CORES) as s:
+        ident = {"user": ME, "admin": True}
+        now = time.time()
+        w = {"id": 1, "start": now + 1800, "end": now + 5400, "reason": "driver"}
+        [cut] = gd.classify_conflicts(s.app.items(), w["start"], w["end"], now)
+        gd.resolve_conflict(s.app, ident, w, cut)
+        calls = s.calls()
+        assert [c.split("TimeLimit")[0] for c in calls] == [f"scontrol update JobId={j} " for j in (7, 8)]
+        [gone] = gd.classify_conflicts(s.app.items(), now, now + H, now)
+        gd.resolve_conflict(s.app, ident, dict(w, start=now), gone)
+        assert s.calls() == ["scancel 7 8"]
+        assert "16 GB, 8 CPUs" in s.mails()[1]
+
+
+def test_unused_cores_go_back_after_a_mail():
+    now = time.time()
+    with slurm_box(CARD, CORES, unused=now - 26 * 60) as s:
+        s.app.tick(now)
+        s.app.tick(now + 10)
+        assert s.calls() == []
+        [mail] = s.mails()
+        assert "holds 8 CPUs" in mail and "taskset -c 2-5,18-21 CMD" in mail
+    with slurm_box(CARD, CORES, unused=now - 90 * 60) as s:
+        s.app.tick(now)
+        assert s.calls() == [] and len(s.mails()) == 1
+        later = now + 301
+        (s.tmp / "ram.json").write_text(json.dumps({"ts": later, "cores": [{"job": 8, "idle_since": now - 5400}]}))
+        s.app.tick(later)
+        assert s.calls() == ["scancel 8"]
+        assert "The card memory of the claim stays yours." in s.mails()[1]
+
+
+def test_cores_stay_when_nobody_knows_their_use():
+    now = time.time()
+    for doc in (
+        None,
+        {"ts": now - 31, "cores": [{"job": 8, "idle_since": now - 9000}]},
+        {"ts": now},
+        {"ts": now, "cores": [{"job": 8}]},
+        {"ts": now, "cores": [{"job": 8, "idle_since": None}]},
+        {"ts": now, "cores": [{"job": 99, "idle_since": now - 9000}]},
+    ):
+        with slurm_box(CARD, CORES, cores_warn_min=0) as s:
+            (s.tmp / "ram.json").write_text(json.dumps(doc))
+            for _ in range(3):
+                s.app.tick(now)
+            assert (s.calls(), s.mails()) == ([], []), doc
+
+
+def test_active_users_are_those_who_used_the_cpus():
+    with slurm_box() as s:
+        for elapsed, used in ((0, {1001: 5, 1002: 50, 999: 0}), (60, {1001: 5.5, 1002: 80, 999: 60, 1003: 30})):
+            for uid, seconds in used.items():
+                d = s.tmp / f"cg/user.slice/user-{uid}.slice"
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "cpu.stat").write_text(f"usage_usec {int(seconds * 1e6)}\n")
+            s.app.publish_active_users(NOW + elapsed)
+            assert (s.tmp / "active").exists() == bool(elapsed)
+        assert (s.tmp / "active").read_text() == f"{int(NOW + 60)}\n1002\n1003\n"
+
+
+def test_plan_of_a_claim_with_cores():
+    with slurm_box() as s:
+        ask = {"gb": 0, "for": "1h", "plan": True}
+        status, plan = request(s.unix(), "POST", "/api/v1/claims", dict(ask, cpus=1, mem_gb=4))
+        assert status == 200 and plan["cpus"] == gd.CORE_THREADS and (plan["gb"], plan["mem_gb"]) == (0, 4)
+        assert request(s.unix(), "POST", "/api/v1/claims", ask)[0] == 400
+        assert request(s.unix(), "POST", "/api/v1/claims", dict(ask, cpus=2, command=["x"]))[0] == 400
+    assert [gd.whole_cores(n, 2) for n in (None, 1, 2, 3, 8)] == [2, 2, 2, 4, 8]
 
 
 if __name__ == "__main__":

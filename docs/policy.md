@@ -223,6 +223,61 @@ and `CLAIM_CAPS_EVERY_S` 300 s. Without a database every claim gets `claim_max_s
 
 A claim that ends or is preempted never restarts.
 
+## Cores and RAM
+
+    dibs claim 16 --cpus 8 --mem 20 --for 3h    # 16 GB of the card, 8 CPUs, 20 GB RAM
+    dibs claim 0 --cpus 4 --mem 8 --for 2h      # no card memory
+
+Such a claim takes the cores and RAM from Slurm, so Slurm gives them to no other job.
+Claims do not stop programs that somebody starts outside of Slurm.
+
+**CPUs are threads.** `--cpus` counts as Slurm does, usually two threads per core. Slurm
+hands out whole cores, so on a box with two threads per core `--cpus 3` gives 4 CPUs,
+which are 2 cores. `--mem` without `--cpus` takes one core with it. `--cpus` without
+`--mem` holds no RAM.
+
+**Using them.** `dibs claim` prints the CPUs, like `8 CPUs (4 cores): 2-5,18-21`. A command
+after `--` runs on them. Start other work with `taskset -c 2-5,18-21 CMD`, or with
+`taskset -c $DIBS_CPUS CMD` after `eval "$(dibs env ID)"`.
+
+**Two jobs, one claim.** The cores are a second Slurm job in `commons` with the comment
+`cpu:8 mem:20 of:ID`, where `ID` is the claim. Its terms are stored nowhere else. `of:` counts only for a claim
+of the same person that has no cores yet, anything else is refused or cancelled.
+
+- The card part starts once the cores have started. When one part has not started after
+  `cores_wait_s` (**setting**, 5 minutes), the whole claim is cancelled. The mail says what
+  was missing and who had it.
+- While it waits, the card part is held in Slurm. When the job with its cores is gone by
+  then, for example because `dibs` was killed, the card part is cancelled after the same time.
+- When the card part ends for any reason, the dashboard cancels the cores in its next
+  round, `loop_s` (**setting**, 30 s). Cancelling or changing the claim does both.
+- A booking with a command that needs the CPUs or RAM takes them from a claim, as from any
+  job in `commons`. The card part stays.
+
+**Unused cores.** Cores that stay unused for `cores_idle_min` (**setting**, 30 minutes) go
+back together with their RAM, and the owner gets mail `cores_warn_min` (**setting**, 5
+minutes) ahead. The card part stays. A claim of 0 GB ends. `dibs-ram` measures the use
+every 10 s (**fixed**, `CORES_EVERY_S`): the time that threads of the owner ran on the
+claimed CPUs, wherever they were started. That covers programs over ssh, in the desktop
+and in rootless containers.
+
+- Cores are unused while that time stays below 5 % of the claimed CPUs, and below half a
+  CPU, over the last minute (**fixed**, `CORES_UNUSED`, `CORES_UNUSED_MAX`,
+  `CORES_WINDOW_S`).
+- Programs that are not bound to CPUs count with the time they happen to spend there.
+- Programs that ended between two readings count as far as those CPUs were busy.
+- Work on those CPUs whose owner nobody can tell, like root in a container, counts as use.
+- Without readings nothing goes back. When `dibs-ram` restarts, is down or cannot read the
+  CPUs of a claim, the 30 minutes start again.
+
+**Share.** With `claims_cpus_max` and `claims_mem_max_gb` (**setting**, off) the claims of
+one person together hold at most that much. The limit applies to a new claim while
+somebody else has a job in Slurm, or has used more than 0.1 CPUs on average over the
+last 10 minutes (**fixed**, `ACTIVE_CORES`, `ACTIVE_WINDOW_S`). When nobody can tell, it
+applies. Claims that already run keep what they have.
+
+Claims of 0 GB are not in the history, and cores do not change the claim length.
+
 ## Number of claims
 
 A person's claims share one grant, so a second claim does not raise their share. By

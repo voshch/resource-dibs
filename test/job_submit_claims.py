@@ -516,6 +516,147 @@ def test_terminal_escapes_reach_nobody(tmp_path):
     assert rc != 0 and "a?]0;b?c" in log
 
 
+SLEEP = "#!/bin/sh\\nexec sleep infinity\\n"
+
+
+def cores(tmp, comment, jobs="", active=None, uid=ME, extra="", script=SLEEP, **over):
+    """(rc, comment, CPUs, MB of RAM, excluded nodes, last message) of a claim of cores beside jobs."""
+    if active is not None:
+        (tmp / "active-users").write_text(active)
+    over = {"claims_cpus_max": "8", "claims_mem_max_gb": "20", "active_users": str(tmp / "active-users"), **over}
+    out = lua(
+        plugin(tmp, placeholder_node="box1-claims", **over).replace(
+            "local THREADS = core_threads()", "local THREADS = 2"
+        )
+        + SLURM
+        + f"""
+slurm.NO_VAL16 = 65534
+slurm.jobs = {{{jobs}}}
+local job = {{partition = "commons", comment = "{comment}", time_limit = 60, script = "{script}"{extra}}}
+local rc = slurm_job_submit(job, PARTS, {uid})
+return table.concat({{rc, job.comment, tostring(job.cpus_per_task), tostring(job.pn_min_memory),
+  tostring(job.exc_nodes), LOG[#LOG] or ""}}, "|")
+"""
+    )
+    rc, comment, cpus, mem, nodes, log = out.split("|", 5)
+    return int(rc), comment, cpus, mem, nodes, log
+
+
+def held(uid, comment, state=1, job_id=7):
+    return f'{{job_id = {job_id}, user_id = {uid}, partition = "commons", comment = "{comment}", job_state = {state}, submit_time = 1}},'
+
+
+def test_a_claim_of_cores_gets_what_its_comment_names(tmp_path):
+    card = held(ME, "gpu:8@0", job_id=12)
+    assert cores(tmp_path, "cpu:8 mem:20 of:12", card)[:5] == (0, "cpu:8 mem:20 of:12", "8", "20480", "box1-claims")
+    big = ", cpus_per_task = 30, min_cpus = 30, pn_min_memory = 99999"
+    assert cores(tmp_path, "cpu:3", extra=big)[:4] == (0, "cpu:4", "4", "100")
+
+
+def test_a_claim_of_cores_takes_no_command_and_no_way_to_more_cpus(tmp_path):
+    assert "runs no command" in cores(tmp_path, "cpu:2", script="#!/bin/sh\\npython3 x\\n")[5]
+    for extra in (", shared = 0", ", ntasks_per_node = 16"):
+        rc, *_, log = cores(tmp_path, "cpu:2", extra=extra)
+        assert rc != 0 and "--exclusive" in log
+    for extra in (", threads_per_core = 1", ", ntasks_per_core = 1"):
+        rc, *_, log = cores(tmp_path, "cpu:2", extra=extra)
+        assert rc != 0 and "no option about threads" in log
+    assert cores(tmp_path, "cpu:2", extra=', array_inx = "1-9"')[0] != 0
+    assert cores(tmp_path, "cpu:2", extra=', tres_per_node = "gres/shard:4"')[0] != 0
+
+
+def test_other_comments_claim_no_cores(tmp_path):
+    assert cores(tmp_path, "mem:40")[:3] == (0, "mem:40", "nil")
+    bad = (
+        "cpu:0",
+        "cpu:8 of:1 mem:2",
+        "cpu:8 mem:0",
+        "cpu:99999",
+        "cpu:8x",
+        "cpu:8 of:12345678901",
+        "cpu:8 mem:1234567",
+    )
+    for comment in bad:
+        rc, *_, log = cores(tmp_path, comment)
+        assert rc != 0 and "claims cores and reads" in log, comment
+
+
+def test_of_names_only_an_open_claim_of_the_same_person_without_cores(tmp_path):
+    for jobs, want in (
+        (held(OTHER, "gpu:8@0"), "not an open claim of yours"),
+        (held(OTHER, ""), "not an open claim of yours"),
+        (held(ME, ""), "not an open claim of yours"),
+        (held(ME, "cpu:2"), "not an open claim of yours"),
+        (held(ME, "gpu:8@0", state=3), "not an open claim of yours"),
+        (held(ME, "gpu:8@0") + held(ME, "cpu:2 of:7", job_id=8), "has cores already"),
+        ("", "you have no claim 7"),
+    ):
+        rc, *_, log = cores(tmp_path, "cpu:2 of:7", jobs)
+        assert rc != 0 and want in log, jobs
+    assert cores(tmp_path, "cpu:2 of:7", held(ME, "gpu:8") + held(OTHER, "cpu:2 of:7", job_id=8))[0] == 0
+
+
+def test_a_claim_that_slurm_does_not_list_yet_gets_its_cores(tmp_path):
+    (tmp_path / "active-users").write_text("")
+    out = lua(
+        plugin(tmp_path)
+        + SLURM
+        + f"""
+local card = {{partition = "commons", comment = "gpu:8", time_limit = 60}}
+local function cores()
+  return {{partition = "commons", comment = "cpu:2 of:7", time_limit = 60, script = "{SLEEP}"}}
+end
+local before = slurm_job_submit(cores(), PARTS, {ME})
+slurm_job_submit(card, PARTS, {ME})
+return before .. "|" .. slurm_job_submit(cores(), PARTS, {ME}) .. "|" .. slurm_job_submit(cores(), PARTS, {OTHER})
+"""
+    )
+    assert out == "-1|0|-1"
+
+
+def test_the_share_counts_all_claims_of_a_person_while_others_work(tmp_path):
+    now = int(time.time())
+    mine = held(ME, "cpu:6 mem:10 of:9", job_id=8)
+    bob = held(OTHER, "gpu:8@0")
+    rc, *_, log = cores(tmp_path, "cpu:4 mem:5", mine + bob, active=f"{now}\n")
+    assert rc != 0
+    assert "at most 8 CPUs (4 cores) and 20 GB RAM on box1 while others use it" in log
+    assert "yours hold 6 CPUs (3 cores) and 10 GB RAM and you ask for 4 CPUs (2 cores) and 5 GB RAM more" in log
+    assert cores(tmp_path, "cpu:2 mem:11", mine + bob)[0] != 0
+    assert cores(tmp_path, "cpu:2 mem:10", mine + bob)[0] == 0
+    assert cores(tmp_path, "cpu:4 mem:5", mine + bob, claims_cpus_max="0", claims_mem_max_gb="0")[0] == 0
+
+
+def test_the_share_is_off_only_when_nobody_else_is_there(tmp_path):
+    now = int(time.time())
+    assert cores(tmp_path, "cpu:16", active=f"{now}\n{ME}\n")[0] == 0
+    assert cores(tmp_path, "cpu:16", held(ME, "cpu:16"), active=f"{now}\n{ME}\n")[0] == 0
+    assert cores(tmp_path, "cpu:16", held(OTHER, "", state=3), active=f"{now}\n")[0] == 0
+    for active in (f"{now}\n{ME}\n{OTHER}\n", f"{now - 900}\n", "junk\n", ""):
+        assert cores(tmp_path, "cpu:16", active=active)[0] != 0, active
+    (tmp_path / "active-users").unlink()
+    assert cores(tmp_path, "cpu:16")[0] != 0
+
+
+def test_the_cores_of_a_card_claim_are_no_second_claim(tmp_path):
+    full = held(ME, "gpu:8@0")
+    assert cores(tmp_path, "cpu:2 of:7", full, claims_open_max="1")[0] == 0
+    assert cores(tmp_path, "cpu:2", full, claims_open_max="1")[0] != 0
+
+
+def test_only_dibs_changes_a_claim_of_cores(tmp_path):
+    for uid, want in ((ME, -1), (DASHBOARD, 0)):
+        out = lua(
+            plugin(tmp_path)
+            + SLURM
+            + f"""
+local rec = {{partition = "commons", comment = "cpu:2", time_limit = 60, job_state = 0, user_id = {ME}}}
+return tostring(slurm_job_modify({{comment = "cpu:30"}}, rec, PARTS, {uid}))
+"""
+        )
+        assert int(out) == want
+
+
 if __name__ == "__main__":
     tests = [(n, f) for n, f in sorted(globals().items()) if n.startswith("test_") and callable(f)]
     failed = 0

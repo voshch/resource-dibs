@@ -5,6 +5,7 @@ split card memory fairly, without taking turns on the whole card.
 
     dibs                                                  # who uses what, and how much you may use
     dibs claim 10 --for 3h -- python train.py             # memory now, for a few hours
+    dibs claim 10 --cpus 8 --mem 20 --for 3h              # with CPU cores and RAM
     dibs book 16 --for 1d --from "tomorrow 09:00" --note "thesis runs"
     dibs bookings
 
@@ -32,7 +33,7 @@ groups name who may use it and who approves.
 | `slurm/job_submit.lua` | slurmctld | holds bookings until approved, checks claims |
 | `sbin/dibs-outbox` | root | hands queued notices to your notify command |
 | `sbin/dibs-metrics` | root | optional: RAM, CPU and disk history per user |
-| `sbin/dibs-ram` | root | optional: logs which work RAM claims would stop, stops nothing |
+| `sbin/dibs-ram` | root | optional: finds claimed cores that are unused, logs which work RAM claims would stop, stops nothing itself |
 | `sbin/dibs-beat`, `dibs-beat-recv` | root | optional: uptime checks, heartbeat to a second machine |
 | `sbin/dibs-maint` | root | optional: maintenance windows, closes logins while one runs |
 | `contrib/google-chat` | root | optional: approve by replying in a Google Chat space |

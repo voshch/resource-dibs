@@ -4,6 +4,19 @@ Versions follow [semantic versioning](https://semver.org). Settings, hook format
 the API under `/api/v1` and the database schema change incompatibly only in a new
 major version. Its entry here says how to move.
 
+## 1.3.0
+
+- A claim can hold CPU cores and RAM beside the card memory, or alone with 0 GB, without
+  a command: `dibs claim 16 --cpus 8 --mem 20 --for 3h`. Slurm gives them to nobody else.
+  `dibs env ID` prints the CPUs as `DIBS_CPUS`. See [Cores and RAM](docs/policy.md#cores-and-ram).
+- Card memory and cores of a claim start together or not at all, and end together.
+- Cores that their owner leaves unused for `cores_idle_min` go back with their RAM, after a
+  mail. Needs `dibs-ram`, which now has a unit, `dibs-ram.service`.
+- `claims_cpus_max` and `claims_mem_max_gb` in `submit.conf` limit what the claims of one
+  person hold while others use the box. Off by default. To use them, also set `active_users`.
+- The Slurm comment `cpu:N [mem:N] [of:ID]` is reserved for claims of cores. Restart
+  slurmctld with the new `job_submit.lua` before people use the new CLI.
+
 ## 1.2.0
 
 - Claims and bookings without a command can sit on a Slurm node of their own, so they no

@@ -57,6 +57,12 @@ every `push_s` seconds:
 The body is JSON with the memory in use, the current and coming claims and bookings,
 and disk usage. The content of `token_file` is sent as a bearer token.
 
+## Use of claimed cores
+
+`dibs-ram` adds `cores` to the file `ram_state` of `dashboard.json`: one entry per running claim of cores with its
+Slurm `job` and `idle_since`, null while the cores are used or nobody can tell. The
+dashboard takes back what stays idle, see [policy.md](policy.md#cores-and-ram).
+
 ## RAM and CPU state
 
 The Now tab shows RAM and CPU beside the cards when a daemon writes the file
@@ -68,7 +74,8 @@ beside `ram`.
 
     {"ts": 1791200000.0, "ram": {...}, "cpu": {...}}
 
-Times are Unix seconds, `_mib` is MiB, `_milli` is thousandths of a core. Every field
+Times are Unix seconds, `_mib` is MiB, `_milli` is thousandths of a CPU. CPUs are
+threads, as Slurm counts them. Every field
 is required unless marked optional.
 
 `ram`:
@@ -94,14 +101,15 @@ is required unless marked optional.
 | Field | Meaning |
 |---|---|
 | `mode` | As for `ram` |
-| `total_milli`, `system_milli`, `used_milli` | Cores of the box, busy outside of users, busy in total with the system |
-| `pool_milli` | Optional. Cores users can run on, the rest of `total_milli` is kept for the system. Without it, all of `total_milli` |
-| `share_milli` | Optional. Cores a user may use without a claim. With one it is the larger of the two, as for RAM |
-| `users` | Object of login to `used_milli`, and with `share_milli` also `claims_milli` and `loan_milli` (excess use: used minus the larger of share and claims, at least 0) |
+| `total_milli`, `system_milli`, `used_milli` | CPUs of the box, busy outside of users, busy in total with the system |
+| `pool_milli` | Optional. CPUs users can run on, the rest of `total_milli` is kept for the system. Without it, all of `total_milli` |
+| `share_milli` | Optional. CPUs a user may use without a claim. With one it is the larger of the two, as for RAM |
+| `users` | Object of login to `used_milli`, `claims_milli` for who claims CPUs, and with `share_milli` also `loan_milli` (excess use: used minus the larger of share and claims, at least 0) |
+| `unused_milli` | Optional, with `claims`. What owners do not use of their claimed CPUs, summed |
 | `claims` | Optional list of claims, see below |
 
 Without `share_milli` the page shows how much CPU is used and by whom, with no limit and
-no excess. Without `claims` there is no CPU column in the table of claims.
+no excess. Without `claims` the page takes the claimed CPUs in the table of claims from the queue.
 
 An entry of `claims`. One job that claims several resources has the same `id` in each
 block and in the watchdog's state, and the page shows it as one row:
@@ -109,7 +117,7 @@ block and in the watchdog's state, and the page shows it as one row:
 | Field | Meaning |
 |---|---|
 | `id`, `user` | Slurm job id and login |
-| `state` | `waiting`, `active`, `short` (active, but its RAM is not all there) or `trial` (mode `log`) |
+| `state` | `waiting`, `active`, `short` (active, but its RAM is not all there) or `trial` (mode `log`, without cores and RAM in Slurm) |
 | `size_mib` or `size_milli` | Size, by block |
 | `used_mib` | `ram` only: how much of it is filled |
 | `gpu_mib` | GPU memory of the same claim, null without |

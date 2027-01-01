@@ -12,8 +12,10 @@ windows that refuse or trim the claims and bookings across them.
 """
 
 import argparse
+import collections
 import datetime as dt
 import decimal
+import glob
 import grp
 import ipaddress
 import json
@@ -65,6 +67,11 @@ DEFAULTS = {
     "maintenance": "/var/lib/dibs/maintenance",
     "maintenance_store": "/var/lib/dibs/maintenance.json",
     "claim_caps": "/var/lib/dibs/claim-caps",
+    "active_users": "/var/lib/dibs/active-users",
+    "cores_wait_s": 300,
+    "cores_idle_min": 30,
+    "cores_warn_min": 5,
+    "cgroup_root": "/sys/fs/cgroup",
     "outbox": "/var/spool/dibs/outbox",
     "outbox_tmp": "/var/spool/dibs/tmp",
     "inbox": "/var/spool/dibs/inbox",
@@ -94,14 +101,26 @@ RAM_CLAIM_PUBLIC = (
     "end",
     "wait_until",
 )
+CORES_FRESH_S = 5
+CORES_SETTLE_S = 5
+ACTIVE_CORES = 0.1
+ACTIVE_WINDOW_S = 600
+ACTIVE_MIN_S = 25
 MIB_PER_GB = 1024
 SUBMIT_TIMEOUT_S = 30
 SBATCH = "/usr/bin/sbatch"
+FIRST_UID = 1000
+SYSTEM_UID = 60000
 MESH_NETS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 PARTITION = {"claim": "commons", "booking": "reserved"}
 JOB_NAME = {"claim": "gpu-claim", "booking": "gpu-booking"}
+CARD_PART = "gpu-claim-part"
 BOOKED_STATES = {"approved", "running", "active"}
 GPU_COMMENT = re.compile(r"gpu:(?P<gb>[1-9]\d*)(?:@(?P<card>0|[1-9]\d*))?")
+CORES_COMMENT = re.compile(
+    r"cpu:(?P<cpus>[1-9]\d{0,3})(?: mem:(?P<mem>[1-9]\d{0,5}))?(?: of:(?P<of>[1-9]\d{0,9}))?", re.ASCII
+)
+SLICE = re.compile(r"user-(\d+)\.slice")
 SHARD_TRES = re.compile(r"gres/shard:(?:c(?P<card>0|[1-9]\d*):)?(?P<gb>[1-9]\d*)")
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 PORT = re.compile(r":\d{1,5}")
@@ -255,6 +274,12 @@ def jtime(value):
     return float(value)
 
 
+def job_memory(job):
+    """MB of RAM a job asks Slurm for, 0 when unknown."""
+    per_node, per_cpu = jtime(job.get("memory_per_node")), jtime(job.get("memory_per_cpu"))
+    return int(per_node or (per_cpu or 0) * (jtime(job.get("cpus")) or 0))
+
+
 def parse_squeue_json(text):
     """Rows of the running and pending jobs in squeue --json output, ids seen twice dropped."""
     jobs = json.loads(text).get("jobs") or []
@@ -268,7 +293,7 @@ def parse_squeue_json(text):
         seen[jid] = seen.get(jid, 0) + 1
         states = j.get("job_state") or []
         states = [states] if isinstance(states, str) else states
-        if "RUNNING" in states:
+        if "RUNNING" in states or "SUSPENDED" in states:
             pending = False
         elif "PENDING" in states:
             pending = True
@@ -284,8 +309,13 @@ def parse_squeue_json(text):
                 "id": jid,
                 "user": str(j.get("user_name") or ""),
                 "partition": str(j.get("partition") or ""),
+                "name": str(j.get("name") or ""),
                 "comment": str(j.get("comment") or ""),
                 "tres": str(j.get("tres_per_node") or ""),
+                "cpus": int(jtime(j.get("cpus")) or 0),
+                "mem_mb": job_memory(j),
+                "node": str(j.get("nodes") or ""),
+                "not_on": str(j.get("excluded_nodes") or ""),
                 "start": start,
                 "end": None if pending else jtime(j.get("end_time")),
                 "limit_s": limit * 60 if limit else None,
@@ -309,10 +339,135 @@ def slurm_match(row):
     return None
 
 
+def core_terms(row):
+    """{"cpus", "mem_gb", "of"} as the owner wrote them in the comment of a job that holds cores, else None.
+
+    of is only what somebody typed, card_of finds the claim it may name.
+    """
+    m = CORES_COMMENT.fullmatch(row["comment"]) if row["partition"] == PARTITION["claim"] else None
+    if not m:
+        return None
+    return {"cpus": int(m["cpus"]), "mem_gb": int(m["mem"] or 0), "of": int(m["of"]) if m["of"] else None}
+
+
 def classify(row):
-    """(kind, gb) of a claim or booking job, None for any other job."""
+    """(kind, gb) of a claim or booking job, 0 GB for a claim of cores alone, None for any other job."""
     km = slurm_match(row)
-    return (km[0], int(km[1]["gb"])) if km else None
+    if km:
+        return km[0], int(km[1]["gb"])
+    terms = core_terms(row)
+    return ("claim", 0) if terms and terms["of"] is None else None
+
+
+def card_of(rows, row):
+    """The card part of the claim whose cores the job of row holds, None without one.
+
+    It has to be a claim of card memory of the same user, and only the first job that names it holds its cores.
+    """
+    terms = core_terms(row)
+    if not terms or terms["of"] is None:
+        return None
+    card = next((r for r in rows if r["id"] == terms["of"] and r["user"] == row["user"]), None)
+    if card is None or not (slurm_match(card) or ("",))[0] == "claim":
+        return None
+    first = min(r["id"] for r in rows if r["user"] == row["user"] and (core_terms(r) or {}).get("of") == card["id"])
+    return card if row["id"] == first else None
+
+
+def orphan(rows, row):
+    """Whether a job holds cores of a claim that is not there, or that it may not name."""
+    terms = core_terms(row)
+    return terms is not None and terms["of"] is not None and card_of(rows, row) is None
+
+
+def cores_of(rows, job_id, user):
+    """The row of the job that holds the cores of user's claim job_id, None without one."""
+    for row in rows:
+        if row["user"] != user or not core_terms(row) or orphan(rows, row):
+            continue
+        card = card_of(rows, row)
+        if job_id == (card or row)["id"]:
+            return row
+    return None
+
+
+def holders(rows, waiting):
+    """Who has the CPUs and RAM the waiting job needs, like bob 12 CPUs and 40 GB RAM (job 33), most CPUs first."""
+    there = [r for r in rows if not r["pending"] and r["node"] and r["node"] != waiting["not_on"]]
+    there.sort(key=lambda r: (-r["cpus"], -r["mem_mb"], r["id"]))
+    return ", ".join(
+        f"{r['user']} {r['cpus']} CPUs and {r['mem_mb'] / MIB_PER_GB:.0f} GB RAM (job {r['id']})" for r in there[:5]
+    )
+
+
+def cores_doc(row, rows=()):
+    """The cores and RAM of a claim as the API shows them, with who has them while it waits, None without."""
+    if row is None:
+        return None
+    terms = core_terms(row)
+    cpus = row["cpus"] or terms["cpus"]
+    settling = row.get("cpu_list") is None and time.time() - (row["start"] or 0) < CORES_SETTLE_S
+    return {
+        "job": row["id"],
+        "cpus": cpus,
+        "cores": math.ceil(cpus / CORE_THREADS),
+        "held_by": holders(rows, row) if row["pending"] else "",
+        "cpu_list": row.get("cpu_list"),
+        "mem_gb": terms["mem_gb"],
+        "state": "waiting" if row["pending"] or settling else "active",
+    }
+
+
+def cpu_numbers(text):
+    """The CPU numbers in a list like 2-5,18."""
+    out = []
+    for part in text.strip().split(","):
+        low, _, high = part.partition("-")
+        out += range(int(low), int(high or low) + 1)
+    return out
+
+
+def job_cpus(cgroup_root, row):
+    """The CPU list of a running job like 2-5,18-21, None when its cgroup does not confine it to its CPUs."""
+    for path in glob.glob(f"{cgroup_root}/system.slice/*slurmstepd.scope/job_{row['id']}/cpuset.cpus.effective"):
+        try:
+            with open(path) as f:
+                text = f.read().strip()
+            if len(cpu_numbers(text)) == row["cpus"]:
+                return text
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def core_threads():
+    """CPUs per core of this box."""
+    try:
+        with open("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list") as f:
+            return len(cpu_numbers(f.read()))
+    except (OSError, ValueError):
+        return 1
+
+
+def whole_cores(cpus, threads):
+    """cpus rounded up to whole cores, one core for None."""
+    return math.ceil((cpus or 1) / threads) * threads
+
+
+def plural(n, word):
+    return f"{n} {word if n == 1 else word + 's'}"
+
+
+CORE_THREADS = core_threads()
+
+
+def size_text(gb, cores):
+    """What a claim or booking asks for, like 16 GB, 8 CPUs (4 cores) and 20 GB RAM."""
+    parts = [f"{gb} GB"] if gb or not cores else []
+    if cores:
+        ram = f" and {cores['mem_gb']} GB RAM" if cores["mem_gb"] else ""
+        parts.append(f"{cores['cpus']} CPUs ({plural(cores['cores'], 'core')}){ram}")
+    return ", ".join(parts)
 
 
 def row_card(row):
@@ -329,6 +484,8 @@ def bind_field(kind, gb, card):
 def item_card(row, kind, note, ncards):
     """The card of a job: Slurm's, else a running booking's 0, else the proposed one, else 0 on a one-card box."""
     card = row_card(row)
+    if classify(row) == ("claim", 0):
+        return None
     if card is None and kind == "booking":
         card = 0 if not row["pending"] else note.get("card")
     if card is None and ncards == 1:
@@ -369,11 +526,14 @@ def build_items(rows, state, notes, me, ncards=1):
             grant = round(b["guarantee_mib"] / MIB_PER_GB, 1) if b and "guarantee_mib" in b else gb
         else:
             c = claims.get(row["id"]) or {}
-            st = c.get("state") or "running"
+            st = c.get("state") or ("running" if gb else "active")
             if c.get("grant_mib") is not None:
                 grant = round(c["grant_mib"] / MIB_PER_GB, 1)
         n = notes.get(row["id"]) or {}
+        cores = cores_of(rows, row["id"], row["user"]) if kind == "claim" else None
         start = row["start"] if row["start"] is not None else n.get("start")
+        if start is None and cores:
+            start = cores["start"]
         end = row["end"]
         if end is None and start is not None and row["limit_s"] is not None:
             end = start + row["limit_s"]
@@ -392,6 +552,7 @@ def build_items(rows, state, notes, me, ncards=1):
                 "protect": n.get("protect_reason"),
                 "protected": bool(n.get("protected")),
                 "card": item_card(row, kind, n, ncards),
+                "cores": cores_doc(cores, rows),
                 "mine": row["user"] == me,
             }
         )
@@ -416,6 +577,7 @@ def ended_items(rows, live, me):
             "protect": r["protect_reason"],
             "protected": bool(r["protected"]),
             "card": r["card"],
+            "cores": None,
             "mine": r["user"] == me,
         }
         for r in rows
@@ -520,7 +682,9 @@ def device_of(state, card):
     return next((c.get("uuid") for c in state.get("cards") or [] if c.get("index") == card), None)
 
 
-def sbatch_argv(home, kind, gb, minutes, begin=None, command=None, cwd=None, cpus=None, mem_gb=None, cli="dibs"):
+def sbatch_argv(
+    home, kind, gb, minutes, begin=None, command=None, cwd=None, cpus=None, mem_gb=None, cli="dibs", held=False
+):
     """The sbatch command line that submits a claim or booking for the user living in home."""
     argv = [
         SBATCH,
@@ -528,12 +692,14 @@ def sbatch_argv(home, kind, gb, minutes, begin=None, command=None, cwd=None, cpu
         "-p",
         PARTITION[kind],
         "-J",
-        JOB_NAME[kind],
+        CARD_PART if held else JOB_NAME[kind],
         f"--comment=gpu:{gb}" if kind == "claim" else f"--gres=shard:{gb}",
         f"--time={minutes}",
     ]
     if begin:
         argv.append(f"--begin={begin}")
+    if held:
+        argv.append("--hold")
     if not command:
         return argv + [
             "--cpus-per-task=1",
@@ -551,6 +717,26 @@ def sbatch_argv(home, kind, gb, minutes, begin=None, command=None, cwd=None, cpu
         f"--output={home}/{cli}-%j.log",
         "--export=NONE",
         "--wrap=exec bash -lc " + shlex.quote(inner),
+    ]
+
+
+def cores_argv(minutes, begin, cpus, mem_gb, of=None):
+    """The sbatch command line that holds cores and RAM for a claim, of its card job if it has one."""
+    return [
+        SBATCH,
+        "--parsable",
+        "-p",
+        PARTITION["claim"],
+        "-J",
+        "cpu-claim",
+        f"--comment=cpu:{cpus}" + (f" mem:{mem_gb}" if mem_gb else "") + (f" of:{of}" if of else ""),
+        f"--time={minutes}",
+        *([f"--begin={begin}"] if begin else []),
+        f"--cpus-per-task={cpus}",
+        f"--mem={f'{mem_gb}G' if mem_gb else '100M'}",
+        "--output=/dev/null",
+        "--export=NONE",
+        "--wrap=exec sleep infinity",
     ]
 
 
@@ -988,6 +1174,7 @@ def classify_conflicts(items, start, end, now):
                 "start": i["start"],
                 "end": i["end"],
                 "request_gb": i["request_gb"],
+                "cores": i["cores"],
                 "action": action,
             }
         )
@@ -1008,7 +1195,7 @@ def conflict_line(c, start, done=False):
         "cancel": "cancelled" if done else "cancel",
         "deny": "denied" if done else "deny",
     }[c["action"]]
-    return f"{c['kind']} {c['id']} of {c['user']} ({c['request_gb']} GB, {c['state']}, {first} to {last}): {verb}"
+    return f"{c['kind']} {c['id']} of {c['user']} ({size_text(c['request_gb'], c['cores'])}, {c['state']}, {first} to {last}): {verb}"
 
 
 def conflict_refusal(w, conflicts, cli="dibs"):
@@ -1124,6 +1311,11 @@ class App:
         self.waste = {}
         self.claim_caps = {}
         self.caps_at = 0.0
+        self.cores_cache = (0.0, [])
+        self.cores_lock = threading.Lock()
+        self.warned = {}
+        self.released = {}
+        self.use = collections.deque()
         self.proxy_uids = set()
         for name in cfg["proxy_users"]:
             try:
@@ -1380,7 +1572,40 @@ class App:
             raise ApiError(500, f"squeue --json gave unreadable output: {e}") from None
 
     def squeue(self):
-        return self.squeue_json() if self.cfg["slurm"] else []
+        """Every running and pending job, with the CPU list of those that hold cores for a claim."""
+        rows = self.squeue_json() if self.cfg["slurm"] else []
+        for row in rows:
+            if core_terms(row) and not row["pending"]:
+                row["cpu_list"] = job_cpus(self.cfg["cgroup_root"], row)
+        return rows
+
+    def cores(self, now):
+        """The cores and RAM of every claim that holds some, read at most every CORES_FRESH_S while none waits."""
+        with self.cores_lock:
+            then, last = self.cores_cache
+            if now - then < (CORES_FRESH_S if all(c["state"] == "active" for c in last) else 1):
+                return last
+            rows = self.squeue()
+            docs = []
+            for row in rows:
+                if not core_terms(row) or orphan(rows, row):
+                    continue
+                card = card_of(rows, row)
+                end = row["end"]
+                if end is None and row["start"] is not None and row["limit_s"] is not None:
+                    end = row["start"] + row["limit_s"]
+                docs.append(
+                    {"id": (card or row)["id"], "user": row["user"], "card": card is not None}
+                    | cores_doc(row, rows)
+                    | {"start": row["start"], "end": end}
+                )
+            self.cores_cache = (now, docs)
+            return docs
+
+    def claim_jobs(self, job_id, user):
+        """The Slurm jobs of user's claim job_id: itself and the one that holds its cores."""
+        row = cores_of(self.squeue(), job_id, user)
+        return [job_id] if row is None or row["id"] == job_id else [job_id, row["id"]]
 
     def job(self, job_id):
         """The fresh squeue row of one job, None when it is not in the queue."""
@@ -1464,7 +1689,7 @@ class App:
         by_id = {i["id"]: i for i in items}
         for row in rows:
             kc = classify(row)
-            if not kc or kc[0] != "claim" or row_card(row) is not None or row["id"] not in by_id:
+            if not kc or kc[0] != "claim" or not kc[1] or row_card(row) is not None or row["id"] not in by_id:
                 continue
             item = by_id[row["id"]]
             start, end = window(item, now)
@@ -1503,7 +1728,7 @@ class App:
         start, end = item["start"], item["end"]
         when = format_time(start) if start is not None else "an unknown time"
         span = format_duration(end - start) if start is not None and end is not None else "?"
-        return f"{item['request_gb']} GB from {when} for {span}"
+        return f"{size_text(item['request_gb'], item['cores'])} from {when} for {span}"
 
     def whois(self, ip):
         now = time.time()
@@ -1587,6 +1812,11 @@ class App:
         self.place_claims(rows, items, now)
         self.refresh_guarantees({i["id"] for i in items if i["kind"] == "booking"})
         self.refresh_claim_caps(now)
+        self.publish_active_users(now)
+        self.release_cards(rows)
+        self.drop_orphans(rows, now)
+        self.drop_late(rows, now)
+        self.return_idle_cores(rows, now)
         self.push_state(now, items)
         pending = [i for i in items if i["kind"] == "booking" and i["state"] == "pending"]
         waiting = []
@@ -1599,6 +1829,161 @@ class App:
             except ApiError as e:
                 log.warning("auto-cancel of booking %s failed: %s", item["id"], e)
         self.announce(waiting)
+
+    def publish_active_users(self, now):
+        """Write who used more than ACTIVE_CORES of the box lately, for the share limit of job_submit.lua."""
+        if not self.cfg["active_users"]:
+            return
+        used = {}
+        try:
+            for path in glob.glob(f"{self.cfg['cgroup_root']}/user.slice/user-*.slice"):
+                uid = int(SLICE.fullmatch(os.path.basename(path))[1])
+                try:
+                    with open(f"{path}/cpu.stat") as f:
+                        used[uid] = int(f.readline().split()[1]) / 1e6
+                except FileNotFoundError:
+                    continue
+        except (OSError, ValueError, IndexError, TypeError) as e:
+            log.warning("reading who uses the CPUs failed: %s", e)
+            return
+        while self.use and (now < self.use[-1][0] or now - self.use[0][0] > ACTIVE_WINDOW_S):
+            self.use.popleft()
+        self.use.append((now, used))
+        then, before = self.use[0]
+        if now - then < ACTIVE_MIN_S:
+            return
+        active = [
+            uid
+            for uid, s in sorted(used.items())
+            if FIRST_UID <= uid < SYSTEM_UID and s - before.get(uid, 0) > ACTIVE_CORES * (now - then)
+        ]
+        publish_text(self.cfg["active_users"], "".join(f"{n}\n" for n in [int(now), *active]))
+
+    def drop_orphans(self, rows, now):
+        """Cancel the cores of claims that ended or that their comment may not name."""
+        for row in rows:
+            if not orphan(rows, row):
+                continue
+            of = core_terms(row)["of"]
+            try:
+                self.slurm(["scancel", str(row["id"])])
+                log.info("cores of %s (job %s) cancelled, %s has no claim %s", row["user"], row["id"], row["user"], of)
+            except ApiError as e:
+                log.warning("cancelling the cores of the ended claim %s failed: %s", of, e)
+
+    def release_cards(self, rows):
+        """Let the held card jobs of claims start whose cores have started."""
+        for row in rows:
+            card = card_of(rows, row)
+            if card and held(card) and not row["pending"]:
+                try:
+                    self.slurm(["scontrol", "release", str(card["id"])])
+                    self.released[card["id"]] = time.time()
+                except ApiError as e:
+                    log.warning(
+                        "starting the card part of claim %s failed, the next reading retries: %s", card["id"], e
+                    )
+
+    def drop_lone_cards(self, rows, now):
+        """Cancel held card parts whose cores never came or are gone, they would wait for ever."""
+        for row in rows:
+            if row["name"] != CARD_PART or row["reason"] != "JobHeldUser" or cores_of(rows, row["id"], row["user"]):
+                continue
+            if not classify(row) or row["submit"] is None or now - row["submit"] < self.cfg["cores_wait_s"]:
+                continue
+            try:
+                self.slurm(["scancel", str(row["id"])])
+            except ApiError as e:
+                log.warning("cancelling the card part %s without cores failed, the next tick retries: %s", row["id"], e)
+                continue
+            self.record_state(row["id"], "cancelled")
+            self.mail(
+                row["user"],
+                f"Claim {row['id']} did not start",
+                f"Your claim {row['id']} on {self.host} was cancelled: the job that should hold its cores is not there.",
+            )
+            log.info("claim %s of %s cancelled, it waited for cores that are not there", row["id"], row["user"])
+
+    def drop_late(self, rows, now):
+        """Cancel claims with cores of which one part did not start within cores_wait_s, and say what was missing."""
+        self.drop_lone_cards(rows, now)
+        for job in set(self.released) - {r["id"] for r in rows}:
+            self.released.pop(job, None)
+        for row in rows:
+            if not core_terms(row) or orphan(rows, row):
+                continue
+            card = card_of(rows, row)
+            if not (row["pending"] or (card and card["pending"])) or row["start"] is None:
+                continue
+            since = row["start"] if card is None else max(row["start"], self.released.get(card["id"], 0))
+            if now - since < self.cfg["cores_wait_s"]:
+                continue
+            name = (card or row)["id"]
+            doc = cores_doc(row, rows)
+            if row["pending"]:
+                why = f"{size_text(0, doc)} were not free"
+                why += f", they are with {doc['held_by']}" if doc["held_by"] else ""
+            else:
+                why = f"the card part did not start, Slurm says {card['reason']}"
+            try:
+                self.slurm(["scancel", *([str(card["id"])] if card else []), str(row["id"])])
+            except ApiError as e:
+                log.warning("cancelling claim %s that did not start failed, the next tick retries: %s", name, e)
+                continue
+            if card:
+                self.record_state(card["id"], "cancelled")
+            waited = format_duration(self.cfg["cores_wait_s"])
+            self.mail(
+                row["user"],
+                f"Claim {name} did not start",
+                f"Your claim {name} on {self.host} did not start within {waited} and was cancelled as a whole: {why}.",
+            )
+            log.info("claim %s of %s cancelled after %s: %s", name, row["user"], waited, why)
+
+    def return_idle_cores(self, rows, now):
+        """Warn the owners of cores that dibs-ram finds unused, and give back those unused for cores_idle_min."""
+        limit, notice = self.cfg["cores_idle_min"] * 60, self.cfg["cores_warn_min"] * 60
+        since = idle_cores(load_json(self.cfg["ram_state"], None), now) if limit else {}
+        held = {r["id"]: r for r in rows if core_terms(r) and not r["pending"]}
+        self.warned = {j: w for j, w in self.warned.items() if j in held and j in since and since[j] <= w}
+        for job_id, began in since.items():
+            row = held.get(job_id)
+            if row is None or now - began < limit - notice:
+                continue
+            doc = cores_doc(row)
+            card = card_of(rows, row)
+            name = (card or row)["id"]
+            size = size_text(0, doc)
+            if job_id not in self.warned:
+                self.warned[job_id] = now
+                at = max(began + limit, now + notice)
+                on = f" on CPUs {doc['cpu_list']}" if doc["cpu_list"] else ""
+                pin = f" Start work on them with: taskset -c {doc['cpu_list']} CMD" if doc["cpu_list"] else ""
+                self.mail(
+                    row["user"],
+                    f"The cores of claim {name} are unused",
+                    f"Your claim {name} on {self.host} holds {size}{on}, and your programs have hardly used these "
+                    f"CPUs since {format_time(began)}. They go back at {format_time(at)} unless you use them.{pin}",
+                )
+                log.info("%s warned, cores of claim %s unused since %s", row["user"], name, format_time(began))
+            elif now - began >= limit and now - self.warned[job_id] >= notice:
+                try:
+                    with self.lock:
+                        fresh = self.job(job_id)
+                        if fresh is None or fresh["user"] != row["user"] or fresh["comment"] != row["comment"]:
+                            continue
+                        self.slurm(["scancel", str(job_id)])
+                except ApiError as e:
+                    log.warning("giving back the cores of claim %s failed, the next tick retries: %s", name, e)
+                    continue
+                del self.warned[job_id]
+                rest = "The card memory of the claim stays yours." if card else "The claim is over."
+                self.mail(
+                    row["user"],
+                    f"The cores of claim {name} went back",
+                    f"{size} of claim {name} on {self.host} went back, unused since {format_time(began)}. {rest}",
+                )
+                log.info("cores of claim %s of %s given back, unused since %s", name, row["user"], format_time(began))
 
     def push_state(self, now, items):
         if not self.cfg["push"] or now - self.pushed < self.cfg["push_s"]:
@@ -1830,6 +2215,17 @@ def announcement(pending, memo, now, url, describe, chat=False, cli="dibs"):
     return text, {"seen": {str(k): v for k, v in seen.items() if k in live}, "done": sorted(done & live), "last": last}
 
 
+def idle_cores(doc, now):
+    """{job: unused since} from the dibs-ram state, empty when it is missing, old or malformed."""
+    try:
+        if doc is None or "cores" not in doc or abs(now - doc["ts"]) > RAM_STATE_STALE_S:
+            return {}
+        return {int(c["job"]): float(c["idle_since"]) for c in doc["cores"] if c["idle_since"] is not None}
+    except (KeyError, TypeError, ValueError) as e:
+        log.warning("the use of claimed cores is unreadable, none go back: %s: %s", type(e).__name__, e)
+        return {}
+
+
 def need_int(body, key, low, required=True):
     value = body.get(key)
     if value is None and not required:
@@ -1978,6 +2374,7 @@ def get_state(app, ident, query, body):
     data["maintenance"] = app.maintenance_docs(time.time())
     data["disk"] = disk_usage(app.cfg["disks"])
     data["colors"] = app.colors()
+    data["cores"] = app.cores(time.time())
     data.update(ram_blocks(load_json(app.cfg["ram_state"], None), ident, time.time()))
     if app.cfg["dashboard_url"]:
         data["dashboard_url"] = app.cfg["dashboard_url"]
@@ -1992,7 +2389,9 @@ def get_bookings(app, ident, query, body):
             raise ValueError
     except ValueError:
         raise ApiError(400, '"from" and "to" are unix seconds') from None
-    live = app.items(ident["user"])
+    rows = app.squeue()
+    app.release_cards(rows)
+    live = app.items(ident["user"], rows)
     items = [
         i
         for i in live
@@ -2011,7 +2410,14 @@ def submit(app, ident, body, kind):
     plan = body.get("plan", False)
     if not isinstance(plan, bool):
         raise ApiError(400, '"plan" must be true or false')
-    gb = need_int(body, "gb", 1)
+    command = need_command(body)
+    cpus = need_int(body, "cpus", 1, required=False)
+    mem_gb = need_int(body, "mem_gb", 1, required=False)
+    cores = kind == "claim" and not command and bool(cpus or mem_gb)
+    gb = need_int(body, "gb", 0 if cores else 1)
+    if cores:
+        cpus = whole_cores(cpus, CORE_THREADS)
+        mem_gb = mem_gb or 0
     check_size(gb, app.pools)
     if not isinstance(body.get("for"), str):
         raise ApiError(400, f'"for" is required, a duration like {DURATION_FORMS}')
@@ -2043,12 +2449,9 @@ def submit(app, ident, body, kind):
         raise ApiError(400, f'"from" is at most {FROM_MAX_S // 86400} days ahead')
     note = need_text(body, "note", kind == "booking", '"note" is required for a booking, say what the GPU is for')
     protect = need_protect(body, kind)
-    command = need_command(body)
     cwd = need_str(body, "cwd", required=False)
     if cwd and (not cwd.startswith("/") or CONTROL.search(cwd)):
         raise ApiError(400, '"cwd" must be an absolute path without control characters')
-    cpus = need_int(body, "cpus", 1, required=False)
-    mem_gb = need_int(body, "mem_gb", 1, required=False)
     windows = app.maintenance_store()["windows"]
     if kind == "claim":
         dur = claim_clamp(windows, start, dur, now, app.host)
@@ -2063,35 +2466,55 @@ def submit(app, ident, body, kind):
         if card is None:
             raise ApiError(409, no_fit(gb, start, start + dur, free, app.pools, app.cfg["cli_name"]))
     if plan:
-        return 200, {"gb": gb, "minutes": minutes, "begin_s": int(begin[4:]) if begin else None}
+        numbers = {"gb": gb, "minutes": minutes, "begin_s": int(begin[4:]) if begin else None}
+        return 200, numbers | ({"cpus": cpus, "mem_gb": mem_gb} if cores else {})
     argv = sbatch_argv(
-        pwd.getpwnam(user).pw_dir, kind, gb, minutes, begin, command, cwd, cpus, mem_gb, app.cfg["cli_name"]
+        pwd.getpwnam(user).pw_dir, kind, gb, minutes, begin, command, cwd, cpus, mem_gb, app.cfg["cli_name"], cores
     )
     if member(user, app.cfg["groups"]["admins"]):
         raise ApiError(403, f"admins submit from a shell on the box: {app.cfg['cli_name']} claim/book there")
-    job_id = app.submit_as(user, argv)
+    job_id = app.submit_as(user, argv) if gb else None
+    claimed = cores_id = None
+    if cores:
+        try:
+            cores_id = app.submit_as(user, cores_argv(minutes, begin, cpus, mem_gb, job_id))
+        except ApiError:
+            if job_id is not None:
+                app.slurm(["scancel", str(job_id)])
+            raise
+        claimed = {
+            "job": cores_id,
+            "cpus": cpus,
+            "cores": cpus // CORE_THREADS,
+            "held_by": "",
+            "cpu_list": None,
+            "mem_gb": mem_gb,
+            "state": "waiting",
+        }
     if kind == "claim":
-        card = app.bind_new_claim(job_id, gb, start, start + dur, now)
-    app.record_submission(
-        job_id,
-        user,
-        kind,
-        gb,
-        note,
-        protect,
-        command,
-        start,
-        start + dur,
-        now,
-        "pending" if kind == "booking" else "running",
-        card,
-    )
+        card = app.bind_new_claim(job_id, gb, start, start + dur, now) if gb else None
+    job_id = job_id or cores_id
+    if gb:
+        app.record_submission(
+            job_id,
+            user,
+            kind,
+            gb,
+            note,
+            protect,
+            command,
+            start,
+            start + dur,
+            now,
+            "pending" if kind == "booking" else "running",
+            card,
+        )
     log.info(
-        "%s submitted %s %s: %s GB from %s for %s on GPU %s",
+        "%s submitted %s %s: %s from %s for %s on GPU %s",
         user,
         kind,
         job_id,
-        gb,
+        size_text(gb, claimed),
         format_time(start),
         format_duration(dur),
         card,
@@ -2110,6 +2533,7 @@ def submit(app, ident, body, kind):
         "protect": protect,
         "protected": False,
         "card": card,
+        "cores": claimed,
         "mine": True,
         "device": device_of(app.state(), card),
     }
@@ -2143,7 +2567,7 @@ def post_registration(app, ident, query, body):
         raise ApiError(
             409,
             f"job {job_id} is not a {kind}: a claim runs in {PARTITION['claim']} with "
-            f"--comment=gpu:N, a booking in {PARTITION['booking']} with --gres=shard:N",
+            f"--comment=gpu:N or cpu:N, a booking in {PARTITION['booking']} with --gres=shard:N",
         )
     if row["submit"] is not None and time.time() - row["submit"] > REGISTER_WINDOW_S:
         raise ApiError(
@@ -2155,30 +2579,33 @@ def post_registration(app, ident, query, body):
     now = time.time()
     state = app.state()
     with app.lock:
-        items = app.items()
+        rows = app.squeue()
+        items = app.items(rows=rows)
         notes = {job_id: {"note": note, "has_command": bool(command), "protect_reason": protect}}
-        item = build_items([row], state, notes, ident["user"], len(app.cfg["cards"]))[0]
+        own = [row, *(r for r in [cores_of(rows, job_id, row["user"])] if r and r["id"] != job_id)]
+        item = build_items(own, state, notes, ident["user"], len(app.cfg["cards"]))[0]
         card = row_card(row)
-        if card is None and (kind == "claim" or held(row)):
+        if kc[1] and card is None and (kind == "claim" or held(row)):
             start, end = window(item, now)
             card, _ = place(kind, kc[1], start, end, items, app.pools, now, skip=job_id)
             if kind == "claim" and card is not None and not app.bind_claim(job_id, kc[1], card):
                 card = None
         item = dict(item, card=card if card is not None else item["card"])
-    app.record_submission(
-        job_id,
-        row["user"],
-        kind,
-        kc[1],
-        note,
-        protect,
-        command,
-        item["start"],
-        item["end"],
-        row["submit"] or now,
-        table_state(item),
-        item["card"],
-    )
+    if kc[1]:
+        app.record_submission(
+            job_id,
+            row["user"],
+            kind,
+            kc[1],
+            note,
+            protect,
+            command,
+            item["start"],
+            item["end"],
+            row["submit"] or now,
+            table_state(item),
+            item["card"],
+        )
     log.info("%s registered %s %s on GPU %s", ident["user"], kind, job_id, item["card"])
     return 201, dict(item, device=device_of(state, item["card"]))
 
@@ -2189,7 +2616,7 @@ def cancel(app, ident, job_id, kind):
         raise ApiError(403, f"{kind} {job_id} belongs to {item['user']}, only they or an admin can cancel it")
     with app.lock:
         row = check_job(app.job(job_id), job_id, kind, item["user"])
-        app.slurm(["scancel", str(job_id)])
+        app.slurm(["scancel", *map(str, app.claim_jobs(job_id, item["user"]))])
     app.record_state(job_id, cancelled_state(row))
     log.info("%s cancelled %s %s of %s", ident["user"], kind, job_id, item["user"])
     return 200, {"id": job_id, "state": "cancelled"}
@@ -2223,6 +2650,8 @@ def modify_plan(item, row, gb, dur, claim_max_s, pools, now, cli="dibs"):
         if start is not None:
             cols["end"] = start + dur
     if gb is not None:
+        if not item["request_gb"]:
+            raise ApiError(409, f"claim {job_id} holds no card memory, claim GPU memory beside it: {cli} claim GB")
         check_size(gb, pools)
         card = row_card(row)
         if card is not None and len(pools) > 1 and gb > pools[card]:
@@ -2287,6 +2716,9 @@ def modify(app, ident, job_id, kind, body):
                 )
         if fields:
             app.slurm(["scontrol", "update", f"JobId={job_id}", *fields])
+        if dur is not None:
+            for other in app.claim_jobs(job_id, item["user"])[1:]:
+                app.slurm(["scontrol", "update", f"JobId={other}", f"TimeLimit={math.ceil(dur / 60)}"])
     if cols:
         app.record_change(job_id, cols)
     if limit is not None:
@@ -2990,10 +3422,12 @@ def resolve_conflict(app, ident, w, c):
         if start is None:
             start = time.time()
         minutes = trim_minutes(w["start"], start) if c["action"] == "trim" else 0
+        jobs = app.claim_jobs(job_id, c["user"])
         if minutes >= 1:
-            app.slurm(["scontrol", "update", f"JobId={job_id}", f"TimeLimit={minutes}"])
+            for j in jobs:
+                app.slurm(["scontrol", "update", f"JobId={j}", f"TimeLimit={minutes}"])
         else:
-            app.slurm(["scancel", str(job_id)])
+            app.slurm(["scancel", *map(str, jobs)])
     if minutes >= 1:
         app.record_change(job_id, {"end": start + minutes * 60})
         app.mail(
